@@ -127,8 +127,10 @@ impl Drop for IscsiTargetServer {
 /// Default number of read worker threads per connection (override: `OWC_ISCSI_READ_WORKERS`;
 /// `0` serves READs inline on the connection thread, i.e. strictly serial like before).
 const DEFAULT_READ_WORKERS: usize = 8;
-/// Upper bound for queued + running READs per connection before the receive loop blocks.
-const MAX_INFLIGHT_READS: usize = 64;
+/// Upper bound for queued + running + unsent READs per connection before the receive loop blocks.
+const MAX_INFLIGHT_READS: usize = 32;
+/// Read buffers kept for reuse per connection.
+const MAX_FREE_BUFS: usize = 16;
 
 fn read_workers_setting() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -138,6 +140,30 @@ fn read_workers_setting() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map_or(DEFAULT_READ_WORKERS, |n| n.min(64))
     })
+}
+
+/// Bytes already received on `stream` but not yet read (`None` if unknown).
+fn pending_rx_bytes(stream: &TcpStream) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const FIONREAD: i32 = 0x4004_667F;
+        extern "system" {
+            fn ioctlsocket(s: usize, cmd: i32, argp: *mut u32) -> i32;
+        }
+        let mut n: u32 = 0;
+        let rc = unsafe { ioctlsocket(stream.as_raw_socket() as usize, FIONREAD, &mut n) };
+        if rc == 0 {
+            Some(n as usize)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = stream;
+        None
+    }
 }
 
 /// A LUN-0 SCSI READ that is served by the read worker pool.
@@ -153,10 +179,20 @@ struct ReadJob {
     wait_ns: u64,
 }
 
+/// A READ whose data is ready and waits to be sent.
+struct ReadDone {
+    job: ReadJob,
+    /// Payload at `[BHS_LEN..]` for single-PDU responses, at `[0..]` otherwise.
+    buf: Vec<u8>,
+    engine_ns: u64,
+    /// Set when the engine read failed: the generic SCSI result to send instead.
+    err: Option<scsi::ScsiResult>,
+}
+
 #[derive(Default)]
 struct ReadQueue {
     jobs: VecDeque<ReadJob>,
-    /// Jobs queued or running.
+    /// READs queued, running or waiting to be sent.
     inflight: usize,
     closed: bool,
 }
@@ -166,16 +202,19 @@ struct ReadQueue {
 /// Ordering rules:
 /// - Every PDU that carries a StatSN is sent while holding `tx`, and its StatSN is taken while
 ///   holding `tx`, so StatSNs appear on the wire in increasing order.
-/// - The receive loop only sends on its own handle (without `tx`) after `wait_reads_idle`, i.e.
-///   when no worker can send anymore (workers release `tx` before they decrement `inflight`).
+/// - Finished READs go to `outq`; whoever gets `tx` via `try_lock` sends everything queued
+///   (flat combining), so no thread ever sleeps on `tx` (avoids a lock convoy).
+/// - A READ leaves `inflight` only after its response was written. The receive loop sends on
+///   its own handle only when `inflight == 0`, i.e. when nobody else writes.
 struct ConnShared {
     stat_sn: AtomicU32,
     exp_cmd_sn: AtomicU32,
     tx: Mutex<TcpStream>,
-    /// Extra handle used only to shut the socket down without taking `tx` (a worker may be
-    /// blocked in a write while holding it).
+    /// Extra handle used only to shut the socket down without taking `tx`.
     ctl: TcpStream,
     queue: Mutex<ReadQueue>,
+    outq: Mutex<VecDeque<ReadDone>>,
+    free_bufs: Mutex<Vec<Vec<u8>>>,
     work_cv: Condvar,
     idle_cv: Condvar,
     failed: AtomicBool,
@@ -198,6 +237,50 @@ impl ConnShared {
     fn fail(&self) {
         self.failed.store(true, Ordering::SeqCst);
         let _ = self.ctl.shutdown(Shutdown::Both);
+    }
+    fn inflight(&self) -> usize {
+        self.queue.lock().inflight
+    }
+    fn take_buf(&self) -> Vec<u8> {
+        self.free_bufs.lock().pop().unwrap_or_default()
+    }
+    fn recycle_buf(&self, buf: Vec<u8>) {
+        let mut f = self.free_bufs.lock();
+        if f.len() < MAX_FREE_BUFS {
+            f.push(buf);
+        }
+    }
+    fn finish_one(&self) {
+        let mut q = self.queue.lock();
+        q.inflight -= 1;
+        drop(q);
+        self.idle_cv.notify_all();
+    }
+
+    /// Sends queued READ responses if no other thread is sending right now. The current sender
+    /// re-checks the queue after releasing `tx`, so nothing pushed before a failed `try_lock`
+    /// is left behind.
+    fn flush_out(&self) {
+        loop {
+            let Some(mut w) = self.tx.try_lock() else {
+                return;
+            };
+            loop {
+                let next = self.outq.lock().pop_front();
+                let Some(mut d) = next else {
+                    break;
+                };
+                if !self.failed.load(Ordering::SeqCst) && send_read_done(&mut w, self, &mut d).is_err() {
+                    self.fail();
+                }
+                self.recycle_buf(std::mem::take(&mut d.buf));
+                self.finish_one();
+            }
+            drop(w);
+            if self.outq.lock().is_empty() {
+                return;
+            }
+        }
     }
 }
 
@@ -304,64 +387,68 @@ fn data_in_header(job: &ReadJob, sh: &ConnShared, sn: u32, dsn: u32, off: usize,
     p
 }
 
-/// Reads the data of `job` from the engine and sends it as Data-In PDU(s) with status.
-/// `buf` is a per-thread scratch buffer that is reused across jobs.
-fn run_read_job(engine: &CacheEngine, sh: &ConnShared, job: &ReadJob, buf: &mut Vec<u8>) -> io::Result<()> {
-    use std::io::Write;
+/// Reads the data of `job` from the engine into `buf` (layout see `ReadDone::buf`).
+fn read_job_data(engine: &CacheEngine, job: ReadJob, mut buf: Vec<u8>) -> ReadDone {
     let len = job.len;
     let send_len = len.min(job.expected_len);
     let pad_len = (4 - (send_len % 4)) % 4;
     // When the response fits in one Data-In PDU, reserve BHS_LEN bytes in front of the payload so
     // [BHS | payload | pad] goes out in ONE write without copying the payload.
-    let single = send_len <= job.max_seg;
-    let base = if single { BHS_LEN } else { 0 };
+    let base = if send_len <= job.max_seg { BHS_LEN } else { 0 };
     let need = base + len.max(send_len + pad_len);
     if buf.len() < need {
         buf.resize(need, 0);
     }
     let engine_start = timing::Stamp::now();
-    if engine.read(job.offset, &mut buf[base..base + len]).is_err() {
+    let err = match engine.read(job.offset, &mut buf[base..base + len]) {
+        Ok(()) => None,
         // Let the generic SCSI path produce the proper status / sense data.
-        let res = scsi::execute(engine, job.lun, &job.cdb, &[]);
-        let mut w = sh.tx.lock();
-        return send_scsi_result(&mut w, sh, job.lun, job.itt, job.expected_len, job.max_seg, true, &res);
+        Err(_) => Some(scsi::execute(engine, job.lun, &job.cdb, &[])),
+    };
+    ReadDone { job, buf, engine_ns: engine_start.elapsed_ns(), err }
+}
+
+/// Sends a finished READ as Data-In PDU(s) with status. Caller holds `tx` (or is the only writer).
+fn send_read_done(w: &mut TcpStream, sh: &ConnShared, d: &mut ReadDone) -> io::Result<()> {
+    use std::io::Write;
+    let job = &d.job;
+    if let Some(res) = &d.err {
+        return send_scsi_result(w, sh, job.lun, job.itt, job.expected_len, job.max_seg, true, res);
     }
-    let engine_ns = engine_start.elapsed_ns();
     let send_start = timing::Stamp::now();
-    {
-        let mut w = sh.tx.lock();
-        let sn = sh.next_stat_sn();
-        if single {
-            let mut p = data_in_header(job, sh, sn, 0, 0, true, send_len);
-            p.bhs[4] = 0;
-            p.bhs[5] = ((send_len >> 16) & 0xFF) as u8;
-            p.bhs[6] = ((send_len >> 8) & 0xFF) as u8;
-            p.bhs[7] = (send_len & 0xFF) as u8;
-            let total_wire = BHS_LEN + send_len + pad_len;
-            buf[..BHS_LEN].copy_from_slice(&p.bhs);
-            if pad_len > 0 {
-                buf[BHS_LEN + send_len..total_wire].fill(0);
-            }
-            w.write_all(&buf[..total_wire])?;
-        } else {
-            let mut off = 0usize;
-            let mut dsn = 0u32;
-            while off < send_len {
-                let chunk = (send_len - off).min(job.max_seg);
-                let last = off + chunk == send_len;
-                let mut p = data_in_header(job, sh, sn, dsn, off, last, send_len);
-                p.write_with_data_to(&buf[off..off + chunk], &mut *w)?;
-                off += chunk;
-                dsn += 1;
-            }
+    let send_len = job.len.min(job.expected_len);
+    let pad_len = (4 - (send_len % 4)) % 4;
+    let sn = sh.next_stat_sn();
+    let buf = &mut d.buf;
+    if send_len <= job.max_seg {
+        let mut p = data_in_header(job, sh, sn, 0, 0, true, send_len);
+        p.bhs[4] = 0;
+        p.bhs[5] = ((send_len >> 16) & 0xFF) as u8;
+        p.bhs[6] = ((send_len >> 8) & 0xFF) as u8;
+        p.bhs[7] = (send_len & 0xFF) as u8;
+        let total_wire = BHS_LEN + send_len + pad_len;
+        buf[..BHS_LEN].copy_from_slice(&p.bhs);
+        if pad_len > 0 {
+            buf[BHS_LEN + send_len..total_wire].fill(0);
+        }
+        w.write_all(&buf[..total_wire])?;
+    } else {
+        let mut off = 0usize;
+        let mut dsn = 0u32;
+        while off < send_len {
+            let chunk = (send_len - off).min(job.max_seg);
+            let last = off + chunk == send_len;
+            let mut p = data_in_header(job, sh, sn, dsn, off, last, send_len);
+            p.write_with_data_to(&buf[off..off + chunk], w)?;
+            off += chunk;
+            dsn += 1;
         }
     }
-    timing::record_read(len, job.wait_ns, engine_ns, send_start.elapsed_ns());
+    timing::record_read(job.len, job.wait_ns, d.engine_ns, send_start.elapsed_ns());
     Ok(())
 }
 
 fn read_worker(engine: Arc<CacheEngine>, sh: Arc<ConnShared>) {
-    let mut buf: Vec<u8> = Vec::new();
     loop {
         let job = {
             let mut q = sh.queue.lock();
@@ -375,17 +462,13 @@ fn read_worker(engine: Arc<CacheEngine>, sh: Arc<ConnShared>) {
                 sh.work_cv.wait(&mut q);
             }
         };
-        if !sh.failed.load(Ordering::SeqCst) && run_read_job(&engine, &sh, &job, &mut buf).is_err() {
-            sh.fail();
-        }
-        let mut q = sh.queue.lock();
-        q.inflight -= 1;
-        drop(q);
-        sh.idle_cv.notify_all();
+        let done = read_job_data(&engine, job, sh.take_buf());
+        sh.outq.lock().push_back(done);
+        sh.flush_out();
     }
 }
 
-/// Read worker pool of one connection, spawned lazily on the first READ.
+/// Read worker pool of one connection, spawned lazily on the first queued READ.
 struct ReadPool {
     sh: Arc<ConnShared>,
     engine: Arc<CacheEngine>,
@@ -394,7 +477,8 @@ struct ReadPool {
 }
 
 impl ReadPool {
-    fn submit(&mut self, job: ReadJob) {
+    /// Queues `job`; returns it back if no worker thread is available.
+    fn submit(&mut self, job: ReadJob) -> Option<ReadJob> {
         if self.workers.len() < self.size {
             let (eng, sh) = (self.engine.clone(), self.sh.clone());
             match std::thread::Builder::new()
@@ -402,16 +486,10 @@ impl ReadPool {
                 .spawn(move || read_worker(eng, sh))
             {
                 Ok(j) => self.workers.push(j),
-                Err(_) if self.workers.is_empty() => {
-                    // No worker at all: serve inline rather than queueing forever.
-                    self.size = 0;
-                    let mut buf = Vec::new();
-                    if run_read_job(&self.engine, &self.sh, &job, &mut buf).is_err() {
-                        self.sh.fail();
-                    }
-                    return;
-                }
                 Err(_) => self.size = self.workers.len(),
+            }
+            if self.workers.is_empty() {
+                return Some(job);
             }
         }
         let mut q = self.sh.queue.lock();
@@ -422,9 +500,10 @@ impl ReadPool {
         q.jobs.push_back(job);
         drop(q);
         self.sh.work_cv.notify_one();
+        None
     }
 
-    /// Blocks until no READ is queued or running (barrier before any other PDU).
+    /// Blocks until every READ has been answered (barrier before any other PDU).
     fn wait_idle(&self) {
         let mut q = self.sh.queue.lock();
         while q.inflight > 0 {
@@ -459,6 +538,8 @@ fn serve_connection(
         tx: Mutex::new(tx),
         ctl,
         queue: Mutex::new(ReadQueue::default()),
+        outq: Mutex::new(VecDeque::new()),
+        free_bufs: Mutex::new(Vec::new()),
         work_cv: Condvar::new(),
         idle_cv: Condvar::new(),
         failed: AtomicBool::new(false),
@@ -493,15 +574,22 @@ fn serve_connection(
         };
         cs.advance_cmd_sn(&pdu);
 
-        // READ fast path: hand the command to the worker pool and keep receiving.
+        // READ fast path.
         if pdu.opcode() == OP_SCSI_CMD {
             if let Some(job) = fast_read_job(&engine, &cs, &pdu, wait_ns) {
-                if pool.size == 0 {
-                    if run_read_job(&engine, &sh, &job, &mut read_buf).is_err() {
+                // Nothing in flight and nothing else received yet (QD1): serve inline, a thread
+                // hand-off would only add wake-up latency. Otherwise hand it to the pool.
+                let inline = pool.size == 0
+                    || (pending.is_empty() && sh.inflight() == 0 && pending_rx_bytes(&stream) == Some(0));
+                let job = if inline { Some(job) } else { pool.submit(job) };
+                if let Some(job) = job {
+                    let mut d = read_job_data(&engine, job, std::mem::take(&mut read_buf));
+                    // inflight == 0 here, so nobody else writes; the lock is uncontended.
+                    let res = send_read_done(&mut sh.tx.lock(), &sh, &mut d);
+                    read_buf = std::mem::take(&mut d.buf);
+                    if res.is_err() {
                         break;
                     }
-                } else {
-                    pool.submit(job);
                 }
                 continue;
             }
