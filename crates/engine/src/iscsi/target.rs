@@ -129,6 +129,9 @@ impl Drop for IscsiTargetServer {
 const DEFAULT_READ_WORKERS: usize = 8;
 /// Upper bound for queued + running + unsent READs per connection before the receive loop blocks.
 const MAX_INFLIGHT_READS: usize = 32;
+/// READs up to this size are served inline when the pipeline is empty (QD1 latency); larger
+/// ones always go to the pool so commands arriving a few microseconds later are not stalled.
+const INLINE_READ_MAX: usize = 16 * 1024;
 /// Read buffers kept for reuse per connection.
 const MAX_FREE_BUFS: usize = 16;
 
@@ -580,7 +583,10 @@ fn serve_connection(
                 // Nothing in flight and nothing else received yet (QD1): serve inline, a thread
                 // hand-off would only add wake-up latency. Otherwise hand it to the pool.
                 let inline = pool.size == 0
-                    || (pending.is_empty() && sh.inflight() == 0 && pending_rx_bytes(&stream) == Some(0));
+                    || (job.len <= INLINE_READ_MAX
+                        && pending.is_empty()
+                        && sh.inflight() == 0
+                        && pending_rx_bytes(&stream) == Some(0));
                 let job = if inline { Some(job) } else { pool.submit(job) };
                 if let Some(job) = job {
                     let mut d = read_job_data(&engine, job, std::mem::take(&mut read_buf));
