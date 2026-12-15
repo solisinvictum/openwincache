@@ -152,8 +152,12 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
                         d[3] = 60;
                         let opt_gran = ((engine.block_size() / sector) as u16).max(1);
                         d[6..8].copy_from_slice(&opt_gran.to_be_bytes());
-                        d[8..12].copy_from_slice(&(2048u32).to_be_bytes()); // max transfer length (1 MiB)
-                        d[12..16].copy_from_slice(&(opt_gran as u32).to_be_bytes());
+                        let max_xfer_blocks = ((1024 * 1024) / sector).max(1) as u32;
+                        d[8..12].copy_from_slice(&max_xfer_blocks.to_be_bytes()); // max transfer length (1 MiB)
+                        // Optimal transfer length = max transfer length. Windows disk.sys splits I/O at the
+                        // reported optimal transfer length, so reporting the cache block size (64 KiB) here
+                        // turned every 1 MiB read into 16 serial 64 KiB iSCSI commands.
+                        d[12..16].copy_from_slice(&max_xfer_blocks.to_be_bytes());
                         // SBC-3 UNMAP limits so Windows NTFS sends TRIM/UNMAP on deleted/cancelled files:
                         d[20..24].copy_from_slice(&(0x0020_0000u32).to_be_bytes()); // max UNMAP LBA count (1 GiB @ 512B)
                         d[24..28].copy_from_slice(&(256u32).to_be_bytes()); // max UNMAP block descriptor count
