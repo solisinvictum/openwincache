@@ -172,6 +172,9 @@ struct ConnShared {
     stat_sn: AtomicU32,
     exp_cmd_sn: AtomicU32,
     tx: Mutex<TcpStream>,
+    /// Extra handle used only to shut the socket down without taking `tx` (a worker may be
+    /// blocked in a write while holding it).
+    ctl: TcpStream,
     queue: Mutex<ReadQueue>,
     work_cv: Condvar,
     idle_cv: Condvar,
@@ -185,13 +188,16 @@ impl ConnShared {
     fn exp_cmd_sn(&self) -> u32 {
         self.exp_cmd_sn.load(Ordering::Acquire)
     }
-    fn max_cmd_sn(&self) -> u32 {
-        self.exp_cmd_sn().wrapping_add(CMD_WINDOW)
+    /// Writes ExpCmdSN and MaxCmdSN from one snapshot (the receive loop may advance it).
+    fn put_cmd_sns(&self, p: &mut Pdu) {
+        let exp = self.exp_cmd_sn();
+        p.set_u32_at(28, exp);
+        p.set_u32_at(32, exp.wrapping_add(CMD_WINDOW));
     }
     /// Marks the connection broken and wakes the receive loop (blocked in a socket read).
     fn fail(&self) {
         self.failed.store(true, Ordering::SeqCst);
-        let _ = self.tx.lock().shutdown(Shutdown::Both);
+        let _ = self.ctl.shutdown(Shutdown::Both);
     }
 }
 
@@ -213,13 +219,12 @@ impl ConnState {
     fn exp_cmd_sn(&self) -> u32 {
         self.sh.exp_cmd_sn()
     }
-    fn max_cmd_sn(&self) -> u32 {
-        self.sh.max_cmd_sn()
-    }
     fn set_sns(&self, p: &mut Pdu) {
         p.set_u32_at(24, self.sh.stat_sn.load(Ordering::Acquire));
-        p.set_u32_at(28, self.exp_cmd_sn());
-        p.set_u32_at(32, self.max_cmd_sn());
+        self.put_cmd_sns(p);
+    }
+    fn put_cmd_sns(&self, p: &mut Pdu) {
+        self.sh.put_cmd_sns(p);
     }
     fn advance_cmd_sn(&mut self, pdu: &Pdu) {
         let cmd_sn = pdu.u32_at(24);
@@ -242,8 +247,7 @@ fn send_nop_in(stream: &mut TcpStream, cs: &mut ConnState, pdu: &Pdu) -> io::Res
     resp.set_u32_at(20, 0xFFFF_FFFF);
     let sn = cs.next_stat_sn();
     resp.set_u32_at(24, sn);
-    resp.set_u32_at(28, cs.exp_cmd_sn());
-    resp.set_u32_at(32, cs.max_cmd_sn());
+    cs.put_cmd_sns(&mut resp);
     resp.data = pdu.data.clone();
     resp.write_to(stream)
 }
@@ -255,8 +259,7 @@ fn send_tmf_resp(stream: &mut TcpStream, cs: &mut ConnState, pdu: &Pdu, response
     resp.set_itt(pdu.itt());
     let sn = cs.next_stat_sn();
     resp.set_u32_at(24, sn);
-    resp.set_u32_at(28, cs.exp_cmd_sn());
-    resp.set_u32_at(32, cs.max_cmd_sn());
+    cs.put_cmd_sns(&mut resp);
     resp.write_to(stream)
 }
 
@@ -291,8 +294,7 @@ fn data_in_header(job: &ReadJob, sh: &ConnShared, sn: u32, dsn: u32, off: usize,
     p.set_itt(job.itt);
     p.set_u32_at(20, 0xFFFF_FFFF);
     p.set_u32_at(24, sn);
-    p.set_u32_at(28, sh.exp_cmd_sn());
-    p.set_u32_at(32, sh.max_cmd_sn());
+    sh.put_cmd_sns(&mut p);
     p.set_u32_at(36, dsn);
     p.set_u32_at(40, off as u32);
     if last && job.expected_len > send_len {
@@ -446,15 +448,16 @@ fn serve_connection(
     target_iqn: String,
     listen_addr: String,
 ) {
-    let tx = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
+    let (tx, ctl) = match (stream.try_clone(), stream.try_clone()) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return,
     };
     engine.iscsi_sessions.fetch_add(1, Ordering::Relaxed);
     let sh = Arc::new(ConnShared {
         stat_sn: AtomicU32::new(1),
         exp_cmd_sn: AtomicU32::new(1),
         tx: Mutex::new(tx),
+        ctl,
         queue: Mutex::new(ReadQueue::default()),
         work_cv: Condvar::new(),
         idle_cv: Condvar::new(),
@@ -545,8 +548,7 @@ fn serve_connection(
                 resp.set_itt(pdu.itt());
                 let sn = cs.next_stat_sn();
                 resp.set_u32_at(24, sn);
-                resp.set_u32_at(28, cs.exp_cmd_sn());
-                resp.set_u32_at(32, cs.max_cmd_sn());
+                cs.put_cmd_sns(&mut resp);
                 let _ = resp.write_to(&mut stream);
                 break;
             }
@@ -557,6 +559,8 @@ fn serve_connection(
             _ => break,
         }
     }
+    // Any exit path ends the session: unblock workers stuck in a socket write, then join them.
+    sh.fail();
     pool.close();
     engine.iscsi_sessions.fetch_sub(1, Ordering::Relaxed);
 }
@@ -629,8 +633,7 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
     resp.set_itt(req.itt());
     let sn = cs.next_stat_sn();
     resp.set_u32_at(24, sn);
-    resp.set_u32_at(28, cs.exp_cmd_sn());
-    resp.set_u32_at(32, cs.max_cmd_sn());
+    cs.put_cmd_sns(&mut resp);
 
     let refs: Vec<(&str, &str)> = out_kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
     resp.data = encode_kv(&refs);
@@ -660,8 +663,7 @@ fn handle_text(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Res
     resp.set_u32_at(20, 0xFFFF_FFFF);
     let sn = cs.next_stat_sn();
     resp.set_u32_at(24, sn);
-    resp.set_u32_at(28, cs.exp_cmd_sn());
-    resp.set_u32_at(32, cs.max_cmd_sn());
+    cs.put_cmd_sns(&mut resp);
     resp.data = data;
     resp.write_to(stream)
 }
@@ -800,8 +802,7 @@ fn send_scsi_result(
             p.set_itt(itt);
             p.set_u32_at(20, 0xFFFF_FFFF);
             p.set_u32_at(24, sn);
-            p.set_u32_at(28, sh.exp_cmd_sn());
-            p.set_u32_at(32, sh.max_cmd_sn());
+            sh.put_cmd_sns(&mut p);
             p.set_u32_at(36, dsn);
             p.set_u32_at(40, off as u32);
             if is_last && expected_len > send_len {
@@ -836,8 +837,7 @@ fn send_scsi_result(
         din.set_itt(itt);
         din.set_u32_at(20, 0xFFFF_FFFF);
         din.set_u32_at(24, sn);
-        din.set_u32_at(28, sh.exp_cmd_sn());
-        din.set_u32_at(32, sh.max_cmd_sn());
+        sh.put_cmd_sns(&mut din);
         return din.write_with_data_to(&res.data_in[..send_len], stream);
     }
 
@@ -846,8 +846,7 @@ fn send_scsi_result(
     resp.bhs[3] = res.status;
     resp.set_itt(itt);
     resp.set_u32_at(24, sn);
-    resp.set_u32_at(28, sh.exp_cmd_sn());
-    resp.set_u32_at(32, sh.max_cmd_sn());
+    sh.put_cmd_sns(&mut resp);
     if !res.sense.is_empty() {
         let slen = res.sense.len() as u16;
         resp.data.extend_from_slice(&slen.to_be_bytes());
