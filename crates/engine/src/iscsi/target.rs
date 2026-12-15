@@ -3,6 +3,7 @@
 use crate::engine::CacheEngine;
 use crate::iscsi::pdu::*;
 use crate::iscsi::scsi::{self, ScsiAction, STATUS_GOOD};
+use crate::iscsi::timing;
 use crate::iscsi::DEFAULT_TARGET_IQN;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -211,11 +212,12 @@ fn serve_connection(
     let mut write_buf: Vec<u8> = Vec::new();
 
     while !stop.load(Ordering::SeqCst) {
-        let pdu = if let Some(p) = pending.pop_front() {
-            p
+        let wait_start = timing::Stamp::now();
+        let (pdu, wait_ns) = if let Some(p) = pending.pop_front() {
+            (p, 0)
         } else {
             match Pdu::read_from(&mut stream) {
-                Ok(p) => p,
+                Ok(p) => (p, wait_start.elapsed_ns()),
                 Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
                     continue;
                 }
@@ -246,7 +248,9 @@ fn serve_connection(
                 }
             }
             OP_SCSI_CMD => {
-                if handle_scsi(
+                let cmd_start = timing::Stamp::now();
+                let mut fast_read = false;
+                let res = handle_scsi(
                     &mut stream,
                     &mut cs,
                     &engine,
@@ -255,9 +259,13 @@ fn serve_connection(
                     &mut pending,
                     &mut read_buf,
                     &mut write_buf,
-                )
-                .is_err()
-                {
+                    wait_ns,
+                    &mut fast_read,
+                );
+                if !fast_read {
+                    timing::record_other(wait_ns, cmd_start.elapsed_ns());
+                }
+                if res.is_err() {
                     break;
                 }
             }
@@ -396,6 +404,8 @@ fn handle_scsi(
     pending: &mut VecDeque<Pdu>,
     read_buf: &mut Vec<u8>,
     write_buf: &mut Vec<u8>,
+    wait_ns: u64,
+    fast_read: &mut bool,
 ) -> io::Result<()> {
     let lun = req.lun();
     let itt = req.itt();
@@ -423,7 +433,10 @@ fn handle_scsi(
                 if read_buf.len() < need {
                     read_buf.resize(need, 0);
                 }
+                let engine_start = timing::Stamp::now();
                 if engine.read(offset, &mut read_buf[BHS_LEN..BHS_LEN + len]).is_ok() {
+                    let engine_ns = engine_start.elapsed_ns();
+                    let send_start = timing::Stamp::now();
                     let sn = cs.next_stat_sn();
                     let mut p = Pdu::new(OP_DATA_IN);
                     p.set_flags(0x81); // F + S
@@ -449,13 +462,18 @@ fn handle_scsi(
                     }
                     use std::io::Write;
                     stream.write_all(&read_buf[..total_wire])?;
+                    *fast_read = true;
+                    timing::record_read(len, wait_ns, engine_ns, send_start.elapsed_ns());
                     return Ok(());
                 }
             } else {
                 if read_buf.len() < len {
                     read_buf.resize(len, 0);
                 }
+                let engine_start = timing::Stamp::now();
                 if engine.read(offset, &mut read_buf[..len]).is_ok() {
+                    let engine_ns = engine_start.elapsed_ns();
+                    let send_start = timing::Stamp::now();
                     let data = &read_buf[..send_len];
                     let mut off = 0usize;
                     let mut dsn = 0u32;
@@ -481,6 +499,8 @@ fn handle_scsi(
                         off += chunk;
                         dsn += 1;
                     }
+                    *fast_read = true;
+                    timing::record_read(len, wait_ns, engine_ns, send_start.elapsed_ns());
                     return Ok(());
                 }
             }

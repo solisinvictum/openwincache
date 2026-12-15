@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Per-phase timing of the iSCSI target hot path, written to %ProgramData%\OpenWinCache\logs\iscsi-timing.log.
+# Diagnostics only, off by default.
+iscsi-timing = []
+
 [dependencies]
 openwincache-protocol.workspace = true
 parking_lot.workspace = true

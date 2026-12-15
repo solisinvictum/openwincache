@@ -4,6 +4,7 @@ pub mod initiator;
 pub mod pdu;
 pub mod scsi;
 pub mod target;
+pub mod timing;
 
 pub use initiator::IscsiInitiatorClient;
 pub use target::IscsiTargetServer;

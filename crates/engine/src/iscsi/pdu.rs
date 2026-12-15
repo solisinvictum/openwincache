@@ -176,8 +176,10 @@ impl Pdu {
             if tx.len() < total {
                 tx.resize(total, 0);
             }
+            let copy_start = crate::iscsi::timing::Stamp::now();
             tx[..BHS_LEN].copy_from_slice(&self.bhs);
             tx[BHS_LEN..BHS_LEN + dlen].copy_from_slice(data);
+            crate::iscsi::timing::add_copy(dlen, copy_start.elapsed_ns());
             if pad_len > 0 {
                 tx[BHS_LEN + dlen..total].fill(0);
             }
