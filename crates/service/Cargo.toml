@@ -8,6 +8,10 @@ license.workspace = true
 name = "openwincache-svc"
 path = "src/main.rs"
 
+[features]
+# Diagnostics: per-phase iSCSI target timing log (see openwincache-engine/iscsi-timing).
+iscsi-timing = ["openwincache-engine/iscsi-timing"]
+
 [dependencies]
 openwincache-protocol.workspace = true
 openwincache-engine.workspace = true
