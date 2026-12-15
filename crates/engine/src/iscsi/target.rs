@@ -465,6 +465,11 @@ fn read_worker(engine: Arc<CacheEngine>, sh: Arc<ConnShared>) {
                 sh.work_cv.wait(&mut q);
             }
         };
+        if sh.failed.load(Ordering::SeqCst) {
+            // Connection is going away: drop the job without touching the disk.
+            sh.finish_one();
+            continue;
+        }
         let done = read_job_data(&engine, job, sh.take_buf());
         sh.outq.lock().push_back(done);
         sh.flush_out();
