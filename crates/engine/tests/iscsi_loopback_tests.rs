@@ -347,3 +347,207 @@ fn loopback_iscsi_unmap_cancels_pending_writeback_without_hdd_writes() {
     srv.shutdown();
     engine.shutdown().unwrap();
 }
+
+mod pipelined_reads {
+    use super::*;
+    use openwincache_engine::iscsi::pdu::*;
+    use std::collections::HashMap;
+    use std::net::TcpStream;
+
+    const DISK: usize = 8 * 1024 * 1024;
+
+    fn pattern(off: usize) -> u8 {
+        ((off / 512) as u8) ^ ((off % 251) as u8)
+    }
+
+    fn setup() -> (IscsiTargetServer, std::sync::Arc<CacheEngine>) {
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: DISK as u64,
+            sector_size: 512,
+            backing: Backing::Memory,
+            ..Default::default()
+        })
+        .unwrap();
+        let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+            capacity_bytes: 4 * 1024 * 1024,
+            backing: Backing::Memory,
+            ..Default::default()
+        })
+        .unwrap();
+        let engine = CacheEngine::new(hdd, ssd, EngineConfig::default()).unwrap();
+        let srv = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+        )
+        .unwrap();
+        // Fill the first 2 MiB with a known pattern through the target itself.
+        let mut c = IscsiInitiatorClient::connect(srv.local_addr(), DEFAULT_TARGET_IQN).unwrap();
+        let data: Vec<u8> = (0..2 * 1024 * 1024).map(pattern).collect();
+        for (i, chunk) in data.chunks(256 * 1024).enumerate() {
+            c.write_blocks((i * 512) as u64, chunk, 512, false).unwrap();
+        }
+        c.logout().unwrap();
+        (srv, engine)
+    }
+
+    fn login(addr: SocketAddr) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut login = Pdu::new(OP_LOGIN_REQ);
+        login.set_flags(0x80 | (1 << 2) | 3);
+        login.set_isid(&[0x40, 0, 1, 2, 3, 5]);
+        login.set_itt(1);
+        login.set_u32_at(24, 1);
+        login.data = encode_kv(&[
+            ("InitiatorName", "iqn.2026-04.org.openwincache:pipelined-reads"),
+            ("SessionType", "Normal"),
+            ("TargetName", DEFAULT_TARGET_IQN),
+            ("MaxRecvDataSegmentLength", "65536"),
+        ]);
+        login.write_to(&mut s).unwrap();
+        let r = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(r.opcode(), OP_LOGIN_RESP);
+        s
+    }
+
+    fn read10(itt: u32, cmd_sn: u32, offset: usize, len: usize) -> Pdu {
+        let mut p = Pdu::new(OP_SCSI_CMD);
+        p.set_flags(0xC0); // F + R
+        p.set_itt(itt);
+        p.set_u32_at(20, len as u32);
+        p.set_u32_at(24, cmd_sn);
+        p.bhs[32] = 0x28;
+        p.bhs[34..38].copy_from_slice(&((offset / 512) as u32).to_be_bytes());
+        p.bhs[39..41].copy_from_slice(&((len / 512) as u16).to_be_bytes());
+        p
+    }
+
+    #[derive(Default)]
+    struct Collected {
+        data: HashMap<u32, Vec<u8>>,
+        status_itts: Vec<u32>,
+        nop_seen: bool,
+    }
+
+    /// Reads PDUs until `n_status` responses carrying a StatSN arrived; checks that StatSNs are
+    /// consecutive in wire order and that Data-In PDUs never exceed MaxRecvDataSegmentLength.
+    fn collect(s: &mut TcpStream, n_status: usize, next_sn: &mut Option<u32>, out: &mut Collected) {
+        let mut seen = 0;
+        while seen < n_status {
+            let p = Pdu::read_from(s).unwrap();
+            let has_status = match p.opcode() {
+                OP_DATA_IN => {
+                    assert!(p.data.len() <= 65536, "Data-In PDU exceeds negotiated segment size");
+                    let off = p.u32_at(40) as usize;
+                    let buf = out.data.entry(p.itt()).or_default();
+                    if buf.len() < off + p.data.len() {
+                        buf.resize(off + p.data.len(), 0);
+                    }
+                    buf[off..off + p.data.len()].copy_from_slice(&p.data);
+                    p.flags() & 0x01 != 0
+                }
+                OP_SCSI_RESP => {
+                    assert_eq!(p.bhs[3], 0, "SCSI status for itt {}", p.itt());
+                    true
+                }
+                OP_NOP_IN => {
+                    out.nop_seen = true;
+                    true
+                }
+                op => panic!("unexpected opcode {op:#x}"),
+            };
+            if has_status {
+                let sn = p.u32_at(24);
+                if let Some(exp) = *next_sn {
+                    assert_eq!(sn, exp, "StatSN out of order");
+                }
+                *next_sn = Some(sn.wrapping_add(1));
+                if p.opcode() != OP_NOP_IN {
+                    out.status_itts.push(p.itt());
+                }
+                seen += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn pipelined_reads_keep_statsn_order_and_data() {
+        let (srv, engine) = setup();
+        let mut s = login(srv.local_addr());
+        let sizes = [4096usize, 65536, 512, 131072, 262144, 8192, 1048576, 4096];
+        let mut expected = HashMap::new();
+        let mut cmd_sn = 1u32;
+        let mut off = 0usize;
+        for i in 0..48u32 {
+            let len = sizes[i as usize % sizes.len()];
+            off = (off + 3 * 4096 + len) % (2 * 1024 * 1024 - len);
+            off -= off % 512;
+            read10(100 + i, cmd_sn, off, len).write_to(&mut s).unwrap();
+            cmd_sn += 1;
+            expected.insert(100 + i, (off, len));
+        }
+        let mut next_sn = None;
+        let mut got = Collected::default();
+        collect(&mut s, expected.len(), &mut next_sn, &mut got);
+        assert_eq!(got.status_itts.len(), expected.len());
+        for (itt, (off, len)) in &expected {
+            let d = &got.data[itt];
+            assert_eq!(d.len(), *len, "itt {itt}");
+            assert!(d.iter().enumerate().all(|(i, b)| *b == pattern(off + i)), "data mismatch itt {itt}");
+        }
+        drop(s);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn write_and_nop_act_as_barrier_between_pipelined_reads() {
+        let (srv, engine) = setup();
+        let mut s = login(srv.local_addr());
+        let region = 64 * 1024; // [64K, 68K)
+        // Several reads of the region, then a WRITE (all data immediate), then reads again + NOP.
+        for i in 0..8u32 {
+            read10(200 + i, 1 + i, region, 4096).write_to(&mut s).unwrap();
+        }
+        let mut w = Pdu::new(OP_SCSI_CMD);
+        w.set_flags(0xA0); // F + W
+        w.set_itt(300);
+        w.set_u32_at(20, 4096);
+        w.set_u32_at(24, 9);
+        w.bhs[32] = 0x2A;
+        w.bhs[34..38].copy_from_slice(&((region / 512) as u32).to_be_bytes());
+        w.bhs[39..41].copy_from_slice(&8u16.to_be_bytes());
+        w.data = vec![0xAB; 4096];
+        w.write_to(&mut s).unwrap();
+        for i in 0..8u32 {
+            read10(400 + i, 10 + i, region, 4096).write_to(&mut s).unwrap();
+        }
+        let mut nop = Pdu::new(OP_NOP_OUT);
+        nop.set_immediate(true);
+        nop.set_final(true);
+        nop.set_itt(500);
+        nop.set_u32_at(20, 0xFFFF_FFFF);
+        nop.set_u32_at(24, 18);
+        nop.data = b"barrier".to_vec();
+        nop.write_to(&mut s).unwrap();
+
+        let mut next_sn = None;
+        let mut got = Collected::default();
+        collect(&mut s, 8 + 1 + 8 + 1, &mut next_sn, &mut got);
+        assert!(got.nop_seen);
+        // The WRITE response comes after every earlier READ and before every later one.
+        let wpos = got.status_itts.iter().position(|&i| i == 300).unwrap();
+        assert!(got.status_itts[..wpos].iter().all(|&i| (200..208).contains(&i)));
+        assert!(got.status_itts[wpos + 1..].iter().all(|&i| (400..408).contains(&i)));
+        for i in 0..8u32 {
+            let old = &got.data[&(200 + i)];
+            assert!(old.iter().enumerate().all(|(k, b)| *b == pattern(region + k)), "read {i} before write saw new data");
+            assert!(got.data[&(400 + i)].iter().all(|b| *b == 0xAB), "read {i} after write saw old data");
+        }
+        drop(s);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+}
