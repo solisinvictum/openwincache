@@ -237,12 +237,11 @@ type FnAddConnection = unsafe extern "system" fn(
     connection_id: *mut IscsiUniqueSessionId,
 ) -> u32;
 
-/// Connections per session (MC/S) from `OWC_ISCSI_MAX_CONNS` (2..=16); `None` = one connection.
+/// Connections per session (MC/S): `OWC_ISCSI_MAX_CONNS` override, else the engine default;
+/// `None` = one connection.
 fn max_conns_setting() -> Option<u32> {
-    std::env::var("OWC_ISCSI_MAX_CONNS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|n| (2..=16).contains(n))
+    let n = openwincache_engine::iscsi::target::max_connections_setting();
+    (n > 1).then_some(n)
 }
 
 pub struct MsIscsiApi {
@@ -383,6 +382,24 @@ impl MsIscsiApi {
         ip: &str,
         port: u16,
     ) -> io::Result<IscsiUniqueSessionId> {
+        let max_conns = max_conns_setting();
+        match self.login_loopback(target_iqn, ip, port, max_conns) {
+            Err(e) if max_conns.is_some() => {
+                // An initiator that refuses the MC/S login still gets a working single-connection session.
+                tracing::warn!(error = %e, "MC/S login failed, retrying with one connection");
+                self.login_loopback(target_iqn, ip, port, None)
+            }
+            r => r,
+        }
+    }
+
+    fn login_loopback(
+        &self,
+        target_iqn: &str,
+        ip: &str,
+        port: u16,
+        max_conns: Option<u32>,
+    ) -> io::Result<IscsiUniqueSessionId> {
         let add_fn: FnAddStaticTarget = unsafe {
             let p = GetProcAddress(self.dll, PCSTR(b"AddIScsiStaticTargetW\0".as_ptr()))
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "AddIScsiStaticTargetW"))?;
@@ -395,8 +412,7 @@ impl MsIscsiApi {
         };
         let iqn = wide(target_iqn);
         let portal = Self::portal(ip, port);
-        // MC/S: OWC_ISCSI_MAX_CONNS > 1 offers more connections per session.
-        let max_conns = max_conns_setting();
+        // MC/S: more than one connection per session when max_conns is set.
         let opts = IscsiLoginOptions {
             version: 0,
             // ISCSI_LOGIN_OPTIONS_MAXIMUM_CONNECTIONS

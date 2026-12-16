@@ -268,12 +268,18 @@ impl SessionTable {
     }
 }
 
-/// Maximum connections per session offered to the initiator (`OWC_ISCSI_MAX_CONNS`, default 1).
-fn max_conns_setting() -> u32 {
+/// Connections per session (MC/S) used unless `OWC_ISCSI_MAX_CONNS` overrides it. The Microsoft
+/// initiator drains one loopback connection at well under 1 GB/s, so several connections are
+/// needed for SSD-speed cache hits; see the connection-count measurements in the MC/S PR.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 4;
+
+/// Maximum connections per session: `OWC_ISCSI_MAX_CONNS` (1..=16, 1 disables MC/S), else
+/// [`DEFAULT_MAX_CONNECTIONS`]. Shared by the target and the service login.
+pub fn max_connections_setting() -> u32 {
     std::env::var("OWC_ISCSI_MAX_CONNS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(1, |n| n.clamp(1, 16))
+        .map_or(DEFAULT_MAX_CONNECTIONS, |n| n.clamp(1, 16))
 }
 
 pub struct IscsiTargetServer {
@@ -301,7 +307,7 @@ impl IscsiTargetServer {
         let active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
         let active_c = active_streams.clone();
         let sessions: Sessions = Arc::new(Mutex::new(SessionTable::default()));
-        let max_conns = Arc::new(AtomicU32::new(max_conns_setting()));
+        let max_conns = Arc::new(AtomicU32::new(max_connections_setting()));
         let max_conns_c = max_conns.clone();
 
         let accept_thread = std::thread::Builder::new()
@@ -362,7 +368,7 @@ impl IscsiTargetServer {
     }
 
     /// Maximum connections per session (MC/S) granted to logins from now on (1..=16).
-    /// Defaults to `OWC_ISCSI_MAX_CONNS`, else 1.
+    /// Defaults to [`max_connections_setting`].
     pub fn set_max_connections(&self, n: u32) {
         self.max_conns.store(n.clamp(1, 16), Ordering::Relaxed);
     }
