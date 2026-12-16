@@ -551,3 +551,265 @@ mod pipelined_reads {
         engine.shutdown().unwrap();
     }
 }
+
+/// Multiple connections per session (MC/S, ErrorRecoveryLevel 0).
+mod mcs {
+    use super::*;
+    use openwincache_engine::iscsi::pdu::*;
+    use std::net::TcpStream;
+
+    const DISK: usize = 8 * 1024 * 1024;
+    const ISID: [u8; 6] = [0x40, 0, 1, 2, 3, 6];
+
+    fn setup(max_conns: u32) -> (IscsiTargetServer, std::sync::Arc<CacheEngine>) {
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: DISK as u64,
+            sector_size: 512,
+            backing: Backing::Memory,
+            ..Default::default()
+        })
+        .unwrap();
+        let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+            capacity_bytes: 4 * 1024 * 1024,
+            backing: Backing::Memory,
+            ..Default::default()
+        })
+        .unwrap();
+        let engine = CacheEngine::new(hdd, ssd, EngineConfig::default()).unwrap();
+        let srv = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+        )
+        .unwrap();
+        srv.set_max_connections(max_conns);
+        (srv, engine)
+    }
+
+    /// Logs in with `tsih` (0 = new session). Returns the stream and the login response.
+    fn login(addr: SocketAddr, tsih: u16, cid: u16, cmd_sn: u32) -> (TcpStream, Pdu) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut login = Pdu::new(OP_LOGIN_REQ);
+        login.set_immediate(true);
+        login.set_flags(0x80 | (1 << 2) | 3);
+        login.set_isid(&ISID);
+        login.set_u16_at(14, tsih);
+        login.set_itt(1);
+        login.set_u16_at(20, cid);
+        login.set_u32_at(24, cmd_sn);
+        let mut kv = vec![
+            ("InitiatorName", "iqn.2026-04.org.openwincache:mcs-test"),
+            ("MaxRecvDataSegmentLength", "65536"),
+        ];
+        if tsih == 0 {
+            kv.extend([("SessionType", "Normal"), ("TargetName", DEFAULT_TARGET_IQN), ("MaxConnections", "4")]);
+        }
+        login.data = encode_kv(&kv);
+        login.write_to(&mut s).unwrap();
+        let r = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(r.opcode(), OP_LOGIN_RESP);
+        (s, r)
+    }
+
+    fn read10(itt: u32, cmd_sn: u32, offset: usize, len: usize) -> Pdu {
+        let mut p = Pdu::new(OP_SCSI_CMD);
+        p.set_flags(0xC0); // F + R
+        p.set_itt(itt);
+        p.set_u32_at(20, len as u32);
+        p.set_u32_at(24, cmd_sn);
+        p.bhs[32] = 0x28;
+        p.bhs[34..38].copy_from_slice(&((offset / 512) as u32).to_be_bytes());
+        p.bhs[39..41].copy_from_slice(&((len / 512) as u16).to_be_bytes());
+        p
+    }
+
+    /// WRITE(10) of `total` bytes, of which `data` is sent as immediate data.
+    fn write10(itt: u32, cmd_sn: u32, offset: usize, total: usize, data: &[u8]) -> Pdu {
+        let mut p = Pdu::new(OP_SCSI_CMD);
+        p.set_flags(0xA0); // F + W
+        p.set_itt(itt);
+        p.set_u32_at(20, total as u32);
+        p.set_u32_at(24, cmd_sn);
+        p.bhs[32] = 0x2A;
+        p.bhs[34..38].copy_from_slice(&((offset / 512) as u32).to_be_bytes());
+        p.bhs[39..41].copy_from_slice(&((total / 512) as u16).to_be_bytes());
+        p.data = data.to_vec();
+        p
+    }
+
+    /// Reads one complete response (Data-In sequence or SCSI Response). Returns (itt, data).
+    fn response(s: &mut TcpStream) -> (u32, Vec<u8>, Pdu) {
+        let mut data = Vec::new();
+        loop {
+            let p = Pdu::read_from(s).unwrap();
+            match p.opcode() {
+                OP_DATA_IN => {
+                    data.extend_from_slice(&p.data);
+                    if p.flags() & 0x01 != 0 {
+                        return (p.itt(), data, p);
+                    }
+                }
+                OP_SCSI_RESP => {
+                    assert_eq!(p.bhs[3], 0, "SCSI status itt {}", p.itt());
+                    return (p.itt(), data, p);
+                }
+                op => panic!("unexpected opcode {op:#x}"),
+            }
+        }
+    }
+
+    /// True if nothing arrives on `s` within `ms` milliseconds.
+    fn silent(s: &mut TcpStream, ms: u64) -> bool {
+        s.set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
+        let mut b = [0u8; 1];
+        let r = s.peek(&mut b);
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut)
+    }
+
+    fn logout(s: &mut TcpStream, itt: u32, cmd_sn: u32, reason: u8) {
+        let mut p = Pdu::new(OP_LOGOUT_REQ);
+        p.set_immediate(true);
+        p.set_flags(0x80 | reason);
+        p.set_itt(itt);
+        p.set_u32_at(24, cmd_sn);
+        p.write_to(s).unwrap();
+        let r = Pdu::read_from(s).unwrap();
+        assert_eq!(r.opcode(), OP_LOGOUT_RESP);
+    }
+
+    fn kv(p: &Pdu, key: &str) -> Option<String> {
+        parse_kv(&p.data).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn second_connection_joins_session_and_limits_apply() {
+        let (srv, engine) = setup(2);
+        let (mut c1, r1) = login(srv.local_addr(), 0, 1, 1);
+        assert_eq!(r1.bhs[36], 0);
+        let tsih = r1.u16_at(14);
+        assert_ne!(tsih, 0);
+        assert_eq!(kv(&r1, "MaxConnections").as_deref(), Some("2"));
+        assert_eq!(r1.u32_at(28), 1, "ExpCmdSN after login = login CmdSN");
+
+        let (mut c2, r2) = login(srv.local_addr(), tsih, 2, 1);
+        assert_eq!((r2.bhs[36], r2.bhs[37]), (0, 0));
+        assert_eq!(r2.u16_at(14), tsih);
+
+        // Third connection exceeds MaxConnections=2; unknown TSIH does not exist.
+        let (_c3, r3) = login(srv.local_addr(), tsih, 3, 1);
+        assert_eq!((r3.bhs[36], r3.bhs[37]), (0x02, 0x06));
+        let (_c4, r4) = login(srv.local_addr(), tsih.wrapping_add(7), 4, 1);
+        assert_eq!((r4.bhs[36], r4.bhs[37]), (0x02, 0x0A));
+
+        // Interleave READs over both connections; ExpCmdSN is session-wide.
+        let mut sn = 1u32;
+        for i in 0..16u32 {
+            let s = if i % 2 == 0 { &mut c1 } else { &mut c2 };
+            read10(100 + i, sn, (i as usize) * 4096, 4096).write_to(s).unwrap();
+            let (itt, data, last) = response(s);
+            assert_eq!(itt, 100 + i);
+            assert_eq!(data.len(), 4096);
+            sn += 1;
+            assert_eq!(last.u32_at(28), sn, "ExpCmdSN after cmd {i}");
+        }
+        logout(&mut c2, 900, sn, 1);
+        drop(c2);
+        // The session survives the removed connection.
+        read10(200, sn, 0, 512).write_to(&mut c1).unwrap();
+        assert_eq!(response(&mut c1).0, 200);
+        logout(&mut c1, 901, sn + 1, 0);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn cmdsn_gap_holds_later_command_on_other_connection() {
+        let (srv, engine) = setup(2);
+        let (mut c1, r1) = login(srv.local_addr(), 0, 1, 10);
+        let tsih = r1.u16_at(14);
+        let (mut c2, _) = login(srv.local_addr(), tsih, 2, 10);
+        let region = 128 * 1024;
+
+        // WRITE with CmdSN 11 arrives first on c2; it must wait for CmdSN 10.
+        write10(300, 11, region, 4096, &[0xAB; 4096]).write_to(&mut c2).unwrap();
+        assert!(silent(&mut c2, 300), "CmdSN 11 executed before CmdSN 10");
+        // READ CmdSN 10 on c1 runs first and sees the old data (zeros).
+        read10(301, 10, region, 4096).write_to(&mut c1).unwrap();
+        let (itt, old, _) = response(&mut c1);
+        assert_eq!(itt, 301);
+        assert!(old.iter().all(|b| *b == 0), "READ 10 saw data of WRITE 11");
+        let (itt, _, w) = response(&mut c2);
+        assert_eq!(itt, 300);
+        assert_eq!(w.u32_at(28), 12);
+        // READ CmdSN 12 sees the new data.
+        read10(302, 12, region, 4096).write_to(&mut c1).unwrap();
+        let (_, new, _) = response(&mut c1);
+        assert!(new.iter().all(|b| *b == 0xAB));
+        logout(&mut c1, 902, 13, 0);
+        drop(c2);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn tmf_on_other_connection_aborts_write_waiting_for_data_out() {
+        let (srv, engine) = setup(2);
+        let (mut c1, r1) = login(srv.local_addr(), 0, 1, 1);
+        let tsih = r1.u16_at(14);
+        let (mut c2, _) = login(srv.local_addr(), tsih, 2, 1);
+
+        // 128 KiB WRITE with 64 KiB immediate data -> R2T; the Data-Out never comes.
+        write10(400, 1, 0, 131072, &[0x11; 65536]).write_to(&mut c2).unwrap();
+        let r2t = Pdu::read_from(&mut c2).unwrap();
+        assert_eq!(r2t.opcode(), OP_R2T);
+
+        let mut tmf = Pdu::new(OP_TMF_REQ);
+        tmf.set_immediate(true);
+        tmf.set_flags(0x80 | 1); // ABORT TASK
+        tmf.set_itt(401);
+        tmf.set_u32_at(20, 400);
+        tmf.set_u32_at(24, 2);
+        let t0 = Instant::now();
+        tmf.write_to(&mut c1).unwrap();
+        let resp = Pdu::read_from(&mut c1).unwrap();
+        assert_eq!(resp.opcode(), OP_TMF_RESP);
+        assert!(t0.elapsed() < Duration::from_secs(3), "TMF waited {:?}", t0.elapsed());
+
+        // The aborted WRITE gets no response; the session continues with the next CmdSN.
+        read10(402, 2, 0, 4096).write_to(&mut c2).unwrap();
+        let (itt, _, _) = response(&mut c2);
+        assert_eq!(itt, 402);
+        logout(&mut c1, 903, 3, 0);
+        drop(c2);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn lost_connection_fails_whole_session() {
+        let (srv, engine) = setup(2);
+        let (mut c1, r1) = login(srv.local_addr(), 0, 1, 1);
+        let tsih = r1.u16_at(14);
+        let (c2, _) = login(srv.local_addr(), tsih, 2, 1);
+        drop(c2); // no Logout: ErrorRecoveryLevel 0 ends the session
+        let t0 = Instant::now();
+        let mut b = [0u8; 1];
+        let n = loop {
+            match c1.peek(&mut b) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break 0,
+            }
+        };
+        assert_eq!(n, 0, "first connection should be closed");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        // A new connection to the dead session is rejected.
+        let (_c3, r3) = login(srv.local_addr(), tsih, 3, 1);
+        assert_eq!((r3.bhs[36], r3.bhs[37]), (0x02, 0x0A));
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+}
