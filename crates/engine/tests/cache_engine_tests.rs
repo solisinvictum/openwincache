@@ -7,6 +7,13 @@ use openwincache_protocol::{CacheMode, EnginePolicy, PrewarmPhase, WorkloadProfi
 use std::sync::Arc;
 use std::time::Duration;
 
+/// True if the environment forces deferred writes on (`OWC_RAM_DEFER_SECS=N`). Tests that check
+/// the synchronous write path (journal contents, sync hooks, durability of acknowledged writes
+/// across a crash) do not apply then; `ram_defer_tests` covers that mode.
+fn defer_forced() -> bool {
+    std::env::var("OWC_RAM_DEFER_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|n| n > 0)
+}
+
 fn mk_devs(hdd_mb: u64, cache_mb: u64, seek_us: u64, smr_every: u64, smr_us: u64) -> (Arc<VirtualDisk>, Arc<VirtualCacheStore>) {
     let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
         capacity_bytes: hdd_mb * 1024 * 1024,
@@ -184,6 +191,10 @@ fn rules_precedence_and_prewarm() {
 
 #[test]
 fn write_back_three_tier_flush_and_write_to_read_promotion() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     let (hdd, ssd) = mk_devs(8, 2, 0, 4, 2000);
     let eng = CacheEngine::new(
         hdd.clone(),
@@ -231,6 +242,10 @@ fn write_back_three_tier_flush_and_write_to_read_promotion() {
 
 #[test]
 fn hdd_fingerprint_mismatch_refuses_dirty_replay_but_allows_clean_reformat() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     let (hdd_a, ssd) = mk_devs(8, 2, 0, 0, 0);
     hdd_a.set_fingerprint(0xAAAA_1111);
     let hdd_b = VirtualDisk::new_shared(VirtualDiskConfig {
@@ -510,6 +525,10 @@ fn persistent_cache_file_reloads_after_restart_with_zero_hdd_reads() {
 
 #[test]
 fn periodic_checkpoint_survives_readonly_crash_but_fences_after_write() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
     for b in 0..8u64 {
         hdd.write_at(b * 65536, &vec![(b as u8) + 10; 65536]).unwrap();
@@ -933,6 +952,10 @@ fn data_writes_away_from_metadata_samples_avoid_hdd_hash_seeks_and_idle_shutdown
 
 #[test]
 fn defer_write_holds_coalesces_overwrites_and_skips_unmapped_temps() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     let (hdd, ssd) = mk_devs(16, 8, 0, 0, 0);
     let mut pol = EnginePolicy::for_profile(WorkloadProfile::Balanced);
     pol.defer_write_secs = 2;
@@ -990,6 +1013,10 @@ fn defer_write_holds_coalesces_overwrites_and_skips_unmapped_temps() {
 
 #[test]
 fn defer_write_wakes_on_policy_change_high_water_and_crash_recovery() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     let (hdd, ssd) = mk_devs(16, 4, 0, 0, 0);
     let mut pol = EnginePolicy::for_profile(WorkloadProfile::Balanced);
     pol.defer_write_secs = 60;

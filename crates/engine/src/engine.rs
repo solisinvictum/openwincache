@@ -4,7 +4,10 @@ use crate::aligned::{with_tls_aligned_buf, AlignedBuffer, AlignedBufferPool, Poo
 use crate::eviction::{PrewarmEvictCursor, S3FifoCache};
 use crate::flusher::{coalesce_batch, FlusherContext, TrickleFlusher};
 use crate::journal::WriteBackJournal;
-use crate::ram_cache::{max_ram_cache_bytes, RamCache, WriteToken, MIN_RAM_CACHE_BYTES};
+use crate::ram_cache::{
+    max_ram_cache_bytes, FlushSnap, RamCache, WriteToken, MAX_WRITE_PCT, MIN_RAM_CACHE_BYTES, MIN_WRITE_PCT, SECTOR,
+};
+use crate::ram_flusher::{RamFlusher, RamFlusherCtl, Tick};
 use crate::rules::{
     query_file_extents, scan_prewarm_candidates, PrewarmSource, RuleAction, RuleEngine,
 };
@@ -196,7 +199,27 @@ pub struct EngineConfig {
     pub ram_cache_bytes: u64,
     /// Lock the RAM cache into physical memory (`VirtualLock`); falls back to smaller/unlocked.
     pub ram_cache_lock: bool,
+    /// Acknowledge writes from the RAM L1 and flush them later (needs `ram_cache_bytes > 0`).
+    /// SYNCHRONIZE CACHE and FUA give no durability guarantee while this is on.
+    pub ram_defer_write: bool,
+    /// Share of the L1 usable for deferred (dirty) data, in percent (5..=95).
+    pub ram_write_pct: u8,
+    /// Target age of deferred data before it is flushed (1 s ..= [`MAX_RAM_DEFER_LATENCY`]).
+    pub ram_defer_latency: Duration,
 }
+
+/// Default write share of the L1 for deferred writes.
+pub const DEFAULT_RAM_WRITE_PCT: u8 = 25;
+/// Default flush latency of deferred writes.
+pub const DEFAULT_RAM_DEFER_LATENCY: Duration = Duration::from_secs(10);
+/// Upper bound of the deferred-write latency.
+pub const MAX_RAM_DEFER_LATENCY: Duration = Duration::from_secs(3600);
+/// Deferred-write flush runs: at most this many contiguous blocks under one set of gates.
+const L1_FLUSH_RUN_BLOCKS: u64 = 16;
+/// Bytes written per durability barrier during a flush round.
+const L1_FLUSH_BATCH_BYTES: usize = 32 * 1024 * 1024;
+/// Longest time a write waits for write space before falling back to a lower-tier write.
+const L1_SPACE_WAIT: Duration = Duration::from_secs(1);
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -211,6 +234,9 @@ impl Default for EngineConfig {
             checkpoint_interval: Duration::from_secs(1800),
             ram_cache_bytes: 0,
             ram_cache_lock: true,
+            ram_defer_write: false,
+            ram_write_pct: DEFAULT_RAM_WRITE_PCT,
+            ram_defer_latency: DEFAULT_RAM_DEFER_LATENCY,
         }
     }
 }
@@ -279,6 +305,12 @@ pub struct CacheEngine {
     block_versions: Arc<Vec<AtomicU64>>,
     /// RAM level-1 cache (see `ram_cache.rs` for the coherence model).
     ram: Option<RamCache>,
+    /// Flush latency of deferred writes (only meaningful when the L1 has deferred writes enabled).
+    ram_defer_latency: Duration,
+    ram_flusher_ctl: Arc<RamFlusherCtl>,
+    ram_flusher: Mutex<Option<RamFlusher>>,
+    /// Last flush round failed (writers then skip waiting for space).
+    ram_flush_failing: AtomicBool,
     #[cfg(feature = "test-hooks")]
     l1_hook: RwLock<Option<L1Hook>>,
     promo_tx: Arc<Mutex<Option<SyncSender<PromoTask>>>>,
@@ -320,6 +352,10 @@ pub enum L1HookPoint {
     BeforeLowerWrite,
     /// Writer: lower-tier write done, L1 post-step not yet run.
     AfterLowerWrite,
+    /// RAM flusher: dirty sectors of a run snapshotted under its gates, lower write not started.
+    FlushSnapshotTaken,
+    /// RAM flusher: durability barrier done (gates released), dirty bits not yet cleared.
+    FlushBeforeClean,
 }
 #[cfg(feature = "test-hooks")]
 pub type L1Hook = Arc<dyn Fn(L1HookPoint, u64) + Send + Sync>;
@@ -601,6 +637,23 @@ impl CacheEngine {
         } else {
             None
         };
+        // `OWC_RAM_DEFER_SECS` (0 = off, N = on with latency N s) and `OWC_RAM_WRITE_PCT` override
+        // the configured deferred-write settings (benchmarks, test runs).
+        let env_u64 = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let (defer, latency) = match env_u64("OWC_RAM_DEFER_SECS") {
+            Some(0) => (false, cfg.ram_defer_latency),
+            Some(n) => (true, Duration::from_secs(n)),
+            None => (cfg.ram_defer_write, cfg.ram_defer_latency),
+        };
+        let latency = latency.clamp(Duration::from_secs(1), MAX_RAM_DEFER_LATENCY);
+        let write_pct = env_u64("OWC_RAM_WRITE_PCT")
+            .map_or(cfg.ram_write_pct, |v| v.min(100) as u8)
+            .clamp(MIN_WRITE_PCT, MAX_WRITE_PCT);
+        if defer {
+            if let Some(l1) = ram.as_ref() {
+                l1.enable_defer(write_pct);
+            }
+        }
 
         let ckpt_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let engine = Arc::new(CacheEngine {
@@ -651,9 +704,26 @@ impl CacheEngine {
             shut_down: AtomicBool::new(false),
             iscsi_sessions: AtomicUsize::new(0),
             ram,
+            ram_defer_latency: latency,
+            ram_flusher_ctl: Arc::new(RamFlusherCtl::default()),
+            ram_flusher: Mutex::new(None),
+            ram_flush_failing: AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             l1_hook: RwLock::new(None),
         });
+
+        if engine.ram.as_ref().is_some_and(|l1| l1.defer_enabled()) {
+            let eng_w = Arc::downgrade(&engine);
+            let interval = (latency / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
+            let f = RamFlusher::start(engine.ram_flusher_ctl.clone(), interval, move || {
+                let Some(eng) = eng_w.upgrade() else { return Tick::Exit };
+                if eng.shut_down.load(Ordering::SeqCst) {
+                    return Tick::Exit;
+                }
+                eng.l1_flush_tick()
+            })?;
+            *engine.ram_flusher.lock() = Some(f);
+        }
 
         let eng_w = Arc::downgrade(&engine);
         let pt = std::thread::Builder::new().name("owc-promoter".into()).spawn(move || {
@@ -911,6 +981,10 @@ impl CacheEngine {
         if self.read_cache.contains(block) {
             return Ok(());
         }
+        // Dirty L1 data is newer than the HDD (like a journal overlay): do not promote.
+        if self.ram.as_ref().is_some_and(|l1| l1.has_dirty(block)) {
+            return Ok(());
+        }
         let off = block * self.block_size;
         if off >= self.hdd.capacity_bytes() {
             return Ok(());
@@ -1075,7 +1149,28 @@ impl CacheEngine {
         let e = end.min((rb1 + 1) * bs);
         // Versions must be sampled before the lower read starts (overlay snapshot included).
         let vers: Vec<u64> = (rb0..=rb1).map(|b| self.version_of(b)).collect();
+        // Deferred (dirty) sectors are newer than the lower tiers: capture them before the lower
+        // read so a flush + eviction during the read cannot hide them (invariant 8).
+        let dirty: Vec<(u64, u16, Vec<u8>)> = if l1.dirty_total() > 0 {
+            (rb0..=rb1).filter_map(|b| l1.dirty_overlay(b).map(|(m, d)| (b, m, d))).collect()
+        } else {
+            Vec::new()
+        };
         self.read_lower(s, &mut buf[(s - offset) as usize..(e - offset) as usize])?;
+        for (b, mask, img) in &dirty {
+            for i in 0..(bs as usize / SECTOR) {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                let ss = b * bs + (i * SECTOR) as u64;
+                let cs = ss.max(s);
+                let ce = (ss + SECTOR as u64).min(e);
+                if cs < ce {
+                    buf[(cs - offset) as usize..(ce - offset) as usize]
+                        .copy_from_slice(&img[(cs - b * bs) as usize..(ce - b * bs) as usize]);
+                }
+            }
+        }
         #[cfg(feature = "test-hooks")]
         self.l1_hook_call(L1HookPoint::AfterLowerRead, rb0);
         for (i, b) in (rb0..=rb1).enumerate() {
@@ -1452,7 +1547,8 @@ impl CacheEngine {
 
     /// Writes `data` at `offset`. With the RAM L1 enabled the write holds the write gates of all
     /// touched blocks, updates the L1 before the lower tiers see the data, and fences racing fills
-    /// afterwards (see `ram_cache.rs`).
+    /// afterwards (see `ram_cache.rs`). With deferred writes enabled the data is acknowledged from
+    /// the L1 and flushed later by the RAM flusher; `fua` is ignored then.
     pub fn write(&self, offset: u64, data: &[u8], fua: bool) -> io::Result<()> {
         let Some(l1) = self.ram.as_ref() else {
             return self.write_lower(offset, data, fua);
@@ -1467,16 +1563,31 @@ impl CacheEngine {
         let end = offset + data.len() as u64;
         let first = offset / bs;
         let last = (end - 1) / bs;
+        if l1.defer_enabled() {
+            if let Some(r) = self.write_deferred(l1, offset, data, first, last) {
+                return r;
+            }
+        }
+        let _gates = l1.lock_gates(first, last);
+        self.write_l1_sync_locked(l1, offset, data, fua)
+    }
+
+    /// Write through the L1 to the lower tiers (caller holds the write gates of all touched blocks).
+    fn write_l1_sync_locked(&self, l1: &RamCache, offset: u64, data: &[u8], fua: bool) -> io::Result<()> {
+        let bs = self.block_size;
+        let end = offset + data.len() as u64;
+        let first = offset / bs;
+        let last = (end - 1) / bs;
         let clip = |b: u64| {
             let s = offset.max(b * bs);
             let e = end.min((b + 1) * bs);
             ((s - b * bs) as usize, (s - offset) as usize, (e - s) as usize)
         };
-        let _gates = l1.lock_gates(first, last);
         let mut toks: Vec<(u64, Option<WriteToken>)> = Vec::with_capacity((last - first + 1) as usize);
         for b in first..=last {
             let (in_blk, at, n) = clip(b);
-            if self.rules.action_for(b * bs, bs) == RuleAction::Exclude {
+            // Excluded blocks are not cached, except that dirty sectors must take the new data.
+            if self.rules.action_for(b * bs, bs) == RuleAction::Exclude && !l1.has_dirty(b) {
                 l1.invalidate(b, in_blk, n, || self.bump_version(b));
                 toks.push((b, None));
             } else {
@@ -1497,6 +1608,319 @@ impl CacheEngine {
             }
         }
         r
+    }
+
+    /// Deferred write: acknowledges `data` from the L1. Returns `None` if the request is not
+    /// eligible (excluded blocks, larger than half the write space, last sector beyond the disk)
+    /// and must take the write-through path.
+    fn write_deferred(
+        &self,
+        l1: &RamCache,
+        offset: u64,
+        data: &[u8],
+        first: u64,
+        last: u64,
+    ) -> Option<io::Result<()>> {
+        let bs = self.block_size;
+        let sec = SECTOR as u64;
+        let end = offset + data.len() as u64;
+        let a0 = offset / sec * sec;
+        let a1 = end.div_ceil(sec) * sec;
+        if a1 > self.hdd.capacity_bytes() {
+            return None;
+        }
+        let nblocks = (last - first + 1) as usize;
+        if nblocks > l1.dirty_cap_total() / 2 {
+            return None;
+        }
+        if (first..=last).any(|b| self.rules.action_for(b * bs, bs) == RuleAction::Exclude) {
+            return None;
+        }
+        // Backpressure before taking gates: the flusher needs gates to make space.
+        self.l1_wait_space(l1, nblocks);
+        let _gates = l1.lock_gates(first, last);
+        // A shutdown may have drained the L1 while this writer waited: nothing may be deferred
+        // after the final drain, so write through under the same gates.
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Some(self.write_l1_sync_locked(l1, offset, data, false));
+        }
+        Some(self.write_deferred_locked(l1, offset, data, a0, a1))
+    }
+
+    fn write_deferred_locked(&self, l1: &RamCache, offset: u64, data: &[u8], a0: u64, a1: u64) -> io::Result<()> {
+        let bs = self.block_size;
+        let sec = SECTOR as u64;
+        let end = offset + data.len() as u64;
+        self.fence_persisted_index_for_write(overlaps_hdd_state_samples(
+            self.hdd.capacity_bytes(),
+            offset,
+            data.len() as u64,
+        ))?;
+        // Partial sectors: read-modify-write through the coherent path before the acknowledgement.
+        let owned;
+        let abuf: &[u8] = if a0 == offset && a1 == end {
+            data
+        } else {
+            let mut v = vec![0u8; (a1 - a0) as usize];
+            if a0 != offset {
+                self.l1_read_sector_locked(l1, a0, &mut v[..SECTOR])?;
+            }
+            let tail = a1 - sec;
+            if a1 != end && (tail != a0 || a0 == offset) {
+                let n = v.len();
+                self.l1_read_sector_locked(l1, tail, &mut v[n - SECTOR..])?;
+            }
+            v[(offset - a0) as usize..(end - a0) as usize].copy_from_slice(data);
+            owned = v;
+            &owned
+        };
+        let mut sync_runs: Vec<(u64, u64)> = Vec::new();
+        for b in a0 / bs..=(a1 - 1) / bs {
+            let s = a0.max(b * bs);
+            let e = a1.min((b + 1) * bs);
+            let src = &abuf[(s - a0) as usize..(e - a0) as usize];
+            if l1.write_deferred(b, (s - b * bs) as usize, src, || self.bump_version(b)) {
+                continue;
+            }
+            l1.stats.sync_fallbacks.fetch_add(1, Ordering::Relaxed);
+            match sync_runs.last_mut() {
+                Some(r) if r.1 + 1 == b => r.1 = b,
+                _ => sync_runs.push((b, b)),
+            }
+        }
+        // Blocks whose shard has no write space left go to the lower tier right away.
+        for (r0, r1) in sync_runs {
+            let s = a0.max(r0 * bs);
+            let e = a1.min((r1 + 1) * bs);
+            self.write_l1_sync_locked(l1, s, &abuf[(s - a0) as usize..(e - a0) as usize], false)?;
+        }
+        if l1.dirty_total() * 4 >= l1.dirty_cap_total() * 3 {
+            self.ram_flusher_ctl.kick();
+        }
+        Ok(())
+    }
+
+    /// Reads the 4 KiB sector at `off` coherently (caller holds the block's write gate): from the
+    /// L1 if valid there, else from the lower tiers.
+    fn l1_read_sector_locked(&self, l1: &RamCache, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let b = off / self.block_size;
+        if l1.try_read(b, (off - b * self.block_size) as usize, buf) {
+            return Ok(());
+        }
+        self.read_lower(off, buf)
+    }
+
+    /// Waits (bounded) until the write space can take `nblocks` more dirty blocks.
+    fn l1_wait_space(&self, l1: &RamCache, nblocks: usize) {
+        let cap = l1.dirty_cap_total();
+        let need = |l1: &RamCache| l1.dirty_total() + nblocks;
+        if need(l1) * 4 >= cap * 3 {
+            self.ram_flusher_ctl.kick();
+        }
+        if need(l1) <= cap || self.ram_flush_failing.load(Ordering::Relaxed) {
+            return;
+        }
+        l1.stats.backpressure_waits.fetch_add(1, Ordering::Relaxed);
+        let deadline = Instant::now() + L1_SPACE_WAIT;
+        while need(l1) > cap && Instant::now() < deadline && !self.shut_down.load(Ordering::Relaxed) {
+            self.ram_flusher_ctl.kick();
+            l1.wait_space(Duration::from_millis(20));
+        }
+    }
+
+    /// One RAM flusher tick (see [`CacheEngine::l1_flush_round`]).
+    fn l1_flush_tick(&self) -> Tick {
+        let Some(l1) = self.ram.as_ref() else { return Tick::Exit };
+        if l1.dirty_total() == 0 {
+            return Tick::Idle;
+        }
+        match self.l1_flush_round(l1, false, false) {
+            Ok(n) => {
+                self.ram_flush_failing.store(false, Ordering::Relaxed);
+                if n == 0 {
+                    Tick::Idle
+                } else {
+                    Tick::Progress
+                }
+            }
+            Err(_) => {
+                self.ram_flush_failing.store(true, Ordering::Relaxed);
+                Tick::Failed
+            }
+        }
+    }
+
+    /// Flushes dirty L1 blocks to the lower tier of the current cache mode (SSD journal in
+    /// write-back, HDD in write-through): all of them with `all`, otherwise those whose deferred
+    /// data reached the latency plus, while the write space is at least 3/4 full, the oldest ones
+    /// down to 1/2. Each run of contiguous blocks is snapshotted and written under its write gates
+    /// (unless `gates_held`: the caller holds all gates); dirty bits are cleared only after the
+    /// durability barrier and only if unchanged. Returns the number of blocks cleaned.
+    fn l1_flush_round(&self, l1: &RamCache, all: bool, gates_held: bool) -> io::Result<usize> {
+        let mut cands = l1.dirty_blocks();
+        if !all {
+            let now = l1.now_ms();
+            let lat = self.ram_defer_latency.as_millis() as u64;
+            let cap = l1.dirty_cap_total();
+            cands.sort_unstable_by_key(|c| c.1);
+            let due = cands.iter().take_while(|c| now.saturating_sub(c.1) >= lat).count();
+            let urgent = if cands.len() * 4 >= cap * 3 { cands.len() - cap / 2 } else { 0 };
+            cands.truncate(due.max(urgent));
+        }
+        if cands.is_empty() {
+            return Ok(0);
+        }
+        let mut blocks: Vec<u64> = cands.into_iter().map(|c| c.0).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let mut pending: Vec<FlushSnap> = Vec::new();
+        let mut pending_bytes = 0usize;
+        let mut modes = (false, false);
+        let mut cleaned = 0usize;
+        let mut i = 0;
+        while i < blocks.len() {
+            let r0 = blocks[i];
+            let mut j = i + 1;
+            while j < blocks.len() && blocks[j] == blocks[j - 1] + 1 && blocks[j] - r0 < L1_FLUSH_RUN_BLOCKS {
+                j += 1;
+            }
+            let r1 = blocks[j - 1];
+            i = j;
+            let res = {
+                let _g = (!gates_held).then(|| l1.lock_gates(r0, r1));
+                let snaps: Vec<FlushSnap> = (r0..=r1).filter_map(|b| l1.flush_snapshot(b)).collect();
+                #[cfg(feature = "test-hooks")]
+                self.l1_hook_call(L1HookPoint::FlushSnapshotTaken, r0);
+                let m0 = self.cache_mode();
+                let r = self.l1_write_snaps(&snaps);
+                for m in [m0, self.cache_mode()] {
+                    match m {
+                        CacheMode::WriteThrough => modes.0 = true,
+                        CacheMode::WriteBack => modes.1 = true,
+                    }
+                }
+                r.map(|n| (snaps, n))
+            };
+            match res {
+                Ok((snaps, n)) => {
+                    pending_bytes += n;
+                    pending.extend(snaps);
+                }
+                Err(e) => {
+                    l1.stats.flush_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = self.l1_flush_commit(l1, &mut pending, &mut modes);
+                    return Err(e);
+                }
+            }
+            if pending_bytes >= L1_FLUSH_BATCH_BYTES {
+                cleaned += self.l1_flush_commit(l1, &mut pending, &mut modes)?;
+                pending_bytes = 0;
+            }
+        }
+        cleaned += self.l1_flush_commit(l1, &mut pending, &mut modes)?;
+        Ok(cleaned)
+    }
+
+    /// Writes the dirty sectors of `snaps` (ascending blocks) to the lower tier, coalescing
+    /// adjacent sectors. Returns the number of bytes written.
+    fn l1_write_snaps(&self, snaps: &[FlushSnap]) -> io::Result<usize> {
+        let bs = self.block_size;
+        let mut seg: Vec<u8> = Vec::new();
+        let mut seg_off = 0u64;
+        let mut total = 0usize;
+        for snap in snaps {
+            for i in 0..(bs as usize / SECTOR) {
+                if snap.mask & (1 << i) == 0 {
+                    continue;
+                }
+                let off = snap.block * bs + (i * SECTOR) as u64;
+                if !seg.is_empty() && seg_off + seg.len() as u64 != off {
+                    self.write_lower(seg_off, &seg, false)?;
+                    total += seg.len();
+                    seg.clear();
+                }
+                if seg.is_empty() {
+                    seg_off = off;
+                }
+                seg.extend_from_slice(&snap.data[i * SECTOR..(i + 1) * SECTOR]);
+            }
+        }
+        if !seg.is_empty() {
+            self.write_lower(seg_off, &seg, false)?;
+            total += seg.len();
+        }
+        Ok(total)
+    }
+
+    /// Durability barrier for the flushed snapshots, then conditional cleaning.
+    fn l1_flush_commit(
+        &self,
+        l1: &RamCache,
+        pending: &mut Vec<FlushSnap>,
+        modes: &mut (bool, bool),
+    ) -> io::Result<usize> {
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let (wt, wb) = std::mem::take(modes);
+        let barrier = (|| {
+            if wt {
+                self.hdd.flush()?;
+            }
+            if wb {
+                let t0 = Instant::now();
+                self.ssd.flush()?;
+                self.telemetry.record_ssd_latency(t0.elapsed().as_micros() as u64);
+            }
+            Ok::<(), io::Error>(())
+        })();
+        if let Err(e) = barrier {
+            l1.stats.flush_errors.fetch_add(1, Ordering::Relaxed);
+            pending.clear();
+            return Err(e);
+        }
+        #[cfg(feature = "test-hooks")]
+        self.l1_hook_call(L1HookPoint::FlushBeforeClean, pending[0].block);
+        let (mut n, mut bytes) = (0usize, 0u64);
+        for snap in pending.drain(..) {
+            if l1.flush_complete(&snap) {
+                n += 1;
+                bytes += snap.mask.count_ones() as u64 * SECTOR as u64;
+            }
+        }
+        l1.stats.flushes.fetch_add(1, Ordering::Relaxed);
+        l1.stats.flushed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(n)
+    }
+
+    /// Flushes every deferred write (caller holds all write gates, so none can be added).
+    fn l1_drain_locked(&self) -> io::Result<()> {
+        let Some(l1) = self.ram.as_ref() else { return Ok(()) };
+        for _ in 0..4 {
+            if l1.dirty_total() == 0 {
+                return Ok(());
+            }
+            self.l1_flush_round(l1, true, true)?;
+        }
+        if l1.dirty_total() == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other("RAM cache: deferred writes could not be flushed"))
+        }
+    }
+
+    /// Stops the RAM flusher without flushing (deferred writes stay in RAM) and waits for a
+    /// running flush round to finish. Lets a simulated crash (drop without `shutdown`) take effect
+    /// at once: otherwise a round in progress keeps the engine alive in the background.
+    pub fn stop_ram_flusher(&self) {
+        if let Some(f) = self.ram_flusher.lock().take() {
+            f.stop();
+        }
+    }
+
+    /// Number of deferred-write bytes not yet flushed (dirty L1 blocks times block size).
+    pub fn l1_dirty_bytes(&self) -> u64 {
+        self.ram.as_ref().map_or(0, |l1| l1.dirty_total() as u64 * self.block_size)
     }
 
     fn write_lower(&self, offset: u64, data: &[u8], fua: bool) -> io::Result<()> {
@@ -1710,6 +2134,16 @@ impl CacheEngine {
     /// Skips redundant `hdd.flush()` calls when no dirty journal records or unflushed write-through
     /// writes exist.
     pub fn flush_all_dirty(&self) -> io::Result<()> {
+        // Deferred writes first: block writes and UNMAPs while the L1 is drained.
+        if let Some(l1) = self.ram.as_ref().filter(|l1| l1.dirty_total() > 0) {
+            let _gates = l1.lock_gates(0, u64::MAX / 2);
+            self.l1_drain_locked()?;
+        }
+        self.flush_journal_all()
+    }
+
+    /// Drains the write-back journal (and pending write-through writes) to the HDD.
+    fn flush_journal_all(&self) -> io::Result<()> {
         let flushed_journal = self.flusher_ctx.flush_all()?;
         if flushed_journal {
             // `flush_one_batch` already flushed the HDD for every drained batch.
@@ -1753,8 +2187,17 @@ impl CacheEngine {
         if mode == *self.cache_mode.read() {
             return Ok(());
         }
+        // With deferred writes: block writes and UNMAPs during the switch and flush the deferred
+        // data into the target of the old mode first.
+        let _gates = self.ram.as_ref().filter(|l1| l1.defer_enabled()).map(|l1| l1.lock_gates(0, u64::MAX / 2));
+        if mode == *self.cache_mode.read() {
+            return Ok(());
+        }
+        if _gates.is_some() {
+            self.l1_drain_locked()?;
+        }
         if mode == CacheMode::WriteThrough {
-            self.flush_all_dirty()?;
+            self.flush_journal_all()?;
             self.flusher_ctx.paused.store(true, Ordering::Relaxed);
         } else {
             self.flusher_ctx.paused.store(false, Ordering::Relaxed);
@@ -1775,7 +2218,8 @@ impl CacheEngine {
         // With the L1 enabled, block writes and UNMAPs until the journal is reset so nothing can be
         // appended (and acknowledged) between the final drain and `reset_empty`.
         let _gates = self.ram.as_ref().map(|l1| l1.lock_gates(0, u64::MAX / 2));
-        self.flush_all_dirty()?;
+        self.l1_drain_locked()?;
+        self.flush_journal_all()?;
         self.read_cache.clear();
         if let Some(l1) = self.ram.as_ref() {
             l1.clear();
@@ -2271,8 +2715,11 @@ impl CacheEngine {
                 if block_valid == 0 {
                     continue;
                 }
-                // Never promote a block that currently has dirty overlays in the write-back journal.
-                if !self.journal.snapshot_overlays(off, block_valid).map_or(true, |v| v.is_empty()) {
+                // Never promote a block that currently has dirty overlays in the write-back journal
+                // or deferred writes in the RAM L1.
+                if !self.journal.snapshot_overlays(off, block_valid).map_or(true, |v| v.is_empty())
+                    || self.ram.as_ref().is_some_and(|l1| l1.has_dirty(b))
+                {
                     continue;
                 }
                 // Priority-aware reservation: uses free slots first, then cold probation/main,
@@ -2415,6 +2862,18 @@ impl CacheEngine {
                 hit_bytes: l1.stats.hit_bytes.load(Ordering::Relaxed),
                 fills: l1.stats.fills.load(Ordering::Relaxed),
                 evictions: l1.stats.evictions.load(Ordering::Relaxed),
+                defer_write: l1.defer_enabled(),
+                defer_latency_secs: if l1.defer_enabled() { self.ram_defer_latency.as_secs() } else { 0 },
+                write_space_bytes: l1.dirty_cap_total() as u64 * self.block_size,
+                dirty_bytes: l1.dirty_total() as u64 * self.block_size,
+                deferred_writes: l1.stats.deferred_writes.load(Ordering::Relaxed),
+                deferred_bytes: l1.stats.deferred_bytes.load(Ordering::Relaxed),
+                flushes: l1.stats.flushes.load(Ordering::Relaxed),
+                flushed_bytes: l1.stats.flushed_bytes.load(Ordering::Relaxed),
+                flush_errors: l1.stats.flush_errors.load(Ordering::Relaxed),
+                sync_fallbacks: l1.stats.sync_fallbacks.load(Ordering::Relaxed),
+                backpressure_waits: l1.stats.backpressure_waits.load(Ordering::Relaxed),
+                discarded_bytes: l1.stats.discarded_bytes.load(Ordering::Relaxed),
             }),
         }
     }
@@ -2436,6 +2895,10 @@ impl CacheEngine {
         self.prewarm.cancel.store(true, Ordering::SeqCst);
         if let Some(t) = self.prewarm.worker.lock().take() {
             let _ = t.join();
+        }
+        // The RAM flusher feeds the journal in write-back mode: stop it before its consumer.
+        if let Some(f) = self.ram_flusher.lock().take() {
+            f.stop();
         }
         if let Some(f) = self.flusher.lock().take() {
             f.stop();
@@ -2539,6 +3002,10 @@ impl CacheEngine {
 
 impl Drop for CacheEngine {
     fn drop(&mut self) {
+        // Deferred writes are not flushed here: dropping without `shutdown` is a crash.
+        if let Some(f) = self.ram_flusher.lock().take() {
+            f.stop();
+        }
         if !self.shut_down.load(Ordering::SeqCst) {
             self.shut_down.store(true, Ordering::SeqCst);
             {

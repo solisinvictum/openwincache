@@ -13,6 +13,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// True if the environment forces deferred writes on (`OWC_RAM_DEFER_SECS=N`). Tests that check
+/// the synchronous write path (journal contents, sync hooks, durability of acknowledged writes
+/// across a crash) do not apply then; `ram_defer_tests` covers that mode.
+fn defer_forced() -> bool {
+    std::env::var("OWC_RAM_DEFER_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|n| n > 0)
+}
+
 const MIB: u64 = 1024 * 1024;
 const BS: u64 = 65536;
 
@@ -95,6 +102,10 @@ fn read_block(eng: &CacheEngine, block: u64) -> Vec<u8> {
 /// entry was evicted.
 #[test]
 fn fill_started_before_write_is_rejected() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     for mode in [CacheMode::WriteThrough, CacheMode::WriteBack] {
         let (hdd, eng) = mk(mode);
         let blk = 5;
@@ -119,6 +130,10 @@ fn fill_started_before_write_is_rejected() {
 /// dropped by the write's post-step.
 #[test]
 fn fill_during_partial_write_is_invalidated() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     for mode in [CacheMode::WriteThrough, CacheMode::WriteBack] {
         let (hdd, eng) = mk(mode);
         let blk = 7;
@@ -146,6 +161,10 @@ fn fill_during_partial_write_is_invalidated() {
 /// the write's post-step must invalidate the refill.
 #[test]
 fn eviction_and_refill_during_write_is_invalidated() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     for mode in [CacheMode::WriteThrough, CacheMode::WriteBack] {
         let (hdd, eng) = mk(mode);
         let blk = 9;
@@ -170,6 +189,10 @@ fn eviction_and_refill_during_write_is_invalidated() {
 /// A fill carrying pre-UNMAP overlay data must not be installed after the UNMAP.
 #[test]
 fn fill_racing_unmap_is_rejected() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     let (hdd, eng) = mk(CacheMode::WriteBack);
     let blk = 11;
     hdd.write_at(blk * BS, &vec![0x11; BS as usize]).unwrap();
