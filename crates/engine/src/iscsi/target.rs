@@ -31,9 +31,10 @@ struct SeqState {
     reads: usize,
     /// A non-READ PDU is executing; nothing else is dispatched until it is done.
     exclusive: bool,
-    /// Incremented by every aborting TMF; `abort_itt` is the referenced task (`None` = all).
+    /// Incremented by every aborting TMF.
     abort_epoch: u64,
-    abort_itt: Option<u32>,
+    /// Recent aborts as (epoch, referenced task); `None` = all tasks. Bounded, see `mark_abort`.
+    aborts: VecDeque<(u64, Option<u32>)>,
 }
 
 /// An iSCSI session with one or more connections (MC/S, ErrorRecoveryLevel 0).
@@ -51,6 +52,8 @@ struct Session {
     cv: Condvar,
     failed: AtomicBool,
     conns: Mutex<Vec<Weak<ConnShared>>>,
+    /// MaxConnections negotiated by the leading login (1 if the initiator did not offer it).
+    max_conns: AtomicU32,
 }
 
 /// Result of waiting for a CmdSN turn.
@@ -70,6 +73,7 @@ impl Session {
             cv: Condvar::new(),
             failed: AtomicBool::new(false),
             conns: Mutex::new(Vec::new()),
+            max_conns: AtomicU32::new(1),
         }
     }
 
@@ -87,8 +91,15 @@ impl Session {
         c.len()
     }
 
-    fn attach(&self, sh: &Arc<ConnShared>) {
-        self.conns.lock().push(Arc::downgrade(sh));
+    /// Adds a connection if the negotiated MaxConnections allows it (check and add are atomic).
+    fn try_attach(&self, sh: &Arc<ConnShared>) -> bool {
+        let mut c = self.conns.lock();
+        c.retain(|w| w.strong_count() > 0);
+        if c.len() as u32 >= self.max_conns.load(Ordering::Relaxed) {
+            return false;
+        }
+        c.push(Arc::downgrade(sh));
+        true
     }
 
     fn detach(&self, sh: &Arc<ConnShared>) {
@@ -195,7 +206,13 @@ impl Session {
     fn mark_abort(&self, itt: Option<u32>) {
         let mut st = self.seq.lock();
         st.abort_epoch += 1;
-        st.abort_itt = itt;
+        let e = st.abort_epoch;
+        st.aborts.push_back((e, itt));
+        // Only commands waiting for Data-Out look at this, and there is at most one per
+        // connection, so a short history is enough.
+        while st.aborts.len() > 64 {
+            st.aborts.pop_front();
+        }
         self.cv.notify_all();
     }
 
@@ -206,7 +223,7 @@ impl Session {
     /// True if a TMF since `epoch` aborted the task `itt` (or all tasks).
     fn aborted_since(&self, epoch: u64, itt: u32) -> bool {
         let st = self.seq.lock();
-        st.abort_epoch != epoch && st.abort_itt.map_or(true, |i| i == itt)
+        st.aborts.iter().any(|&(e, a)| e > epoch && a.map_or(true, |i| i == itt))
     }
 }
 
@@ -307,7 +324,7 @@ impl IscsiTargetServer {
                             let addr_s = addr.to_string();
                             let active_rm = active_c.clone();
                             let sess = sessions.clone();
-                            let mc = max_conns_c.load(Ordering::Relaxed);
+                            let mc = max_conns_c.clone();
                             workers.retain(|w| !w.is_finished());
                             if let Ok(j) = std::thread::Builder::new()
                                 .name("owc-iscsi-conn".into())
@@ -565,7 +582,10 @@ struct ConnState {
     ttt_gen: AtomicU32,
     sessions: Sessions,
     tsih: u16,
-    max_conns: u32,
+    /// Target limit for MaxConnections, read at each login.
+    max_conns: Arc<AtomicU32>,
+    /// This connection created the session (its login negotiates session-wide keys).
+    leading: bool,
 }
 
 impl ConnState {
@@ -814,7 +834,7 @@ fn serve_connection(
     target_iqn: String,
     listen_addr: String,
     sessions: Sessions,
-    max_conns: u32,
+    max_conns: Arc<AtomicU32>,
 ) {
     let (tx, ctl) = match (stream.try_clone(), stream.try_clone()) {
         (Ok(a), Ok(b)) => (a, b),
@@ -846,6 +866,7 @@ fn serve_connection(
         sessions,
         tsih: 0,
         max_conns,
+        leading: false,
     };
     let mut sess: Option<Arc<Session>> = None;
     // Clean exit via Logout; `close_session` = logout reason 0 (close the whole session).
@@ -880,9 +901,6 @@ fn serve_connection(
             let res = handle_login(&mut stream, &mut cs, &pdu);
             if sess.is_none() {
                 sess = cs.session();
-                if let Some(s) = &sess {
-                    s.attach(&sh);
-                }
             }
             if res.is_err() {
                 break;
@@ -1013,6 +1031,7 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
 
     let mut out_kv: Vec<(&str, String)> = Vec::new();
     let mut offered_first_burst: Option<usize> = None;
+    let mut negotiated_max_conns: Option<u32> = None;
     let mut offered_max_burst: Option<usize> = None;
     for (k, v) in &kvs {
         match k.as_str() {
@@ -1038,7 +1057,9 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
             "ErrorRecoveryLevel" => out_kv.push(("ErrorRecoveryLevel", "0".into())),
             "MaxConnections" => {
                 let offered = v.parse::<u32>().unwrap_or(1).max(1);
-                out_kv.push(("MaxConnections", offered.min(cs.max_conns).to_string()));
+                let n = offered.min(cs.max_conns.load(Ordering::Relaxed).clamp(1, 16));
+                negotiated_max_conns = Some(n);
+                out_kv.push(("MaxConnections", n.to_string()));
             }
             "MaxOutstandingR2T" => out_kv.push(("MaxOutstandingR2T", "1".into())),
             "FirstBurstLength" => {
@@ -1075,7 +1096,9 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
         let req_tsih = req.u16_at(14);
         if req_tsih == 0 {
             let (tsih, s) = cs.sessions.lock().create(cs.exp_cmd_sn());
+            let _ = s.try_attach(&cs.sh);
             cs.tsih = tsih;
+            cs.leading = true;
             let _ = cs.sh.sess.set(s);
         } else {
             let found = cs.sessions.lock().get(req_tsih);
@@ -1084,13 +1107,19 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
                 Some(s) if s.is_failed() => reject = Some(0x0A),
                 None => reject = Some(0x0A),
                 // 0x06: too many connections on this session.
-                Some(s) if s.live_conns() as u32 >= cs.max_conns => reject = Some(0x06),
+                Some(s) if !s.try_attach(&cs.sh) => reject = Some(0x06),
                 Some(s) => {
                     cs.tsih = req_tsih;
                     let _ = cs.sh.sess.set(s);
                 }
             }
         }
+    }
+
+    // The leading login fixes the session's MaxConnections (RFC 3720 default 1). It may arrive
+    // in a later login PDU than the one that created the session.
+    if let (true, Some(n), Some(s)) = (cs.leading, negotiated_max_conns, cs.sh.sess.get()) {
+        s.max_conns.store(n, Ordering::Relaxed);
     }
 
     let mut resp = Pdu::new(OP_LOGIN_RESP);
@@ -1233,7 +1262,8 @@ fn handle_scsi(
                                 let func = pdu.flags() & 0x7F;
                                 let ref_itt = pdu.u32_at(20);
                                 send_tmf_resp(stream, cs, &pdu, 0x00)?;
-                                if (func == 1 && ref_itt == itt) || matches!(func, 2 | 5) {
+                                // ABORT TASK for this command, or a function that aborts all tasks.
+                                if (func == 1 && ref_itt == itt) || matches!(func, 2 | 4..=7) {
                                     return Ok(());
                                 }
                             }

@@ -726,6 +726,47 @@ mod mcs {
     }
 
     #[test]
+    fn session_without_negotiated_max_connections_allows_one_connection() {
+        let (srv, engine) = setup(4);
+        // Leading login in two stages; MaxConnections is not offered (RFC 3720 default 1).
+        let mut s = TcpStream::connect(srv.local_addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut l = Pdu::new(OP_LOGIN_REQ);
+        l.set_immediate(true);
+        l.set_flags(0x80 | 1); // T=1, CSG=0 (security), NSG=1
+        l.set_isid(&ISID);
+        l.set_itt(1);
+        l.set_u32_at(24, 1);
+        l.data = encode_kv(&[
+            ("InitiatorName", "iqn.2026-04.org.openwincache:mcs-test"),
+            ("SessionType", "Normal"),
+            ("TargetName", DEFAULT_TARGET_IQN),
+            ("AuthMethod", "None"),
+        ]);
+        l.write_to(&mut s).unwrap();
+        let r = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(r.bhs[36], 0);
+        let tsih = r.u16_at(14);
+        let mut l2 = Pdu::new(OP_LOGIN_REQ);
+        l2.set_immediate(true);
+        l2.set_flags(0x80 | (1 << 2) | 3);
+        l2.set_isid(&ISID);
+        l2.set_u16_at(14, tsih);
+        l2.set_itt(1);
+        l2.set_u32_at(24, 1);
+        l2.data = encode_kv(&[("MaxRecvDataSegmentLength", "65536")]);
+        l2.write_to(&mut s).unwrap();
+        let r2 = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(r2.bhs[36], 0);
+        assert_eq!(kv(&r2, "MaxConnections"), None);
+        let (_c2, r3) = login(srv.local_addr(), tsih, 2, 1);
+        assert_eq!((r3.bhs[36], r3.bhs[37]), (0x02, 0x06));
+        logout(&mut s, 900, 1, 0);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
     fn cmdsn_gap_holds_later_command_on_other_connection() {
         let (srv, engine) = setup(2);
         let (mut c1, r1) = login(srv.local_addr(), 0, 1, 10);
