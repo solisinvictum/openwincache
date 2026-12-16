@@ -24,6 +24,23 @@ pub enum CacheMode {
     WriteBack,
 }
 
+/// When deferred writes held in the RAM cache are flushed (modelled on PrimoCache's write modes).
+/// Every mode also flushes urgently when the write space is (almost) full.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RamFlushMode {
+    /// Flush all deferred data each time the latency interval expires.
+    Native,
+    /// Native, plus: at 90 % of the write space flush the oldest 15 % of it (while idle).
+    #[default]
+    Intelligent,
+    /// Native, plus: flush all deferred data whenever the disk is idle.
+    IdleFlush,
+    /// Native, plus: at 40 % of the write space flush down to 20 % (while idle).
+    Buffer,
+    /// Spread the flushing smoothly over the latency (at most 120 s) instead of bursts.
+    Average,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkloadProfile {
     Balanced,
@@ -273,6 +290,15 @@ pub struct SetupConfig {
     /// Target age of deferred writes before they are flushed, in seconds.
     #[serde(default = "default_ram_defer_latency_secs")]
     pub ram_defer_latency_secs: u32,
+    /// When deferred writes are flushed.
+    #[serde(default)]
+    pub ram_flush_mode: RamFlushMode,
+    /// Intelligent/Buffer: run the threshold flushes even while the disk is busy.
+    #[serde(default)]
+    pub ram_flush_ignore_idle: bool,
+    /// Flushed blocks are reused first for new data (keeps more room for reads of other data).
+    #[serde(default)]
+    pub ram_free_on_written: bool,
 }
 
 impl Default for SetupConfig {
@@ -297,6 +323,9 @@ impl Default for SetupConfig {
             ram_defer_write: false,
             ram_write_pct: default_ram_write_pct(),
             ram_defer_latency_secs: default_ram_defer_latency_secs(),
+            ram_flush_mode: RamFlushMode::default(),
+            ram_flush_ignore_idle: false,
+            ram_free_on_written: false,
         }
     }
 }
@@ -446,6 +475,14 @@ pub struct RamCacheStatus {
     /// Deferred bytes dropped by UNMAP.
     #[serde(default)]
     pub discarded_bytes: u64,
+    /// Active flush mode (None while deferred writes are off).
+    #[serde(default)]
+    pub flush_mode: Option<RamFlushMode>,
+    #[serde(default)]
+    pub free_on_written: bool,
+    /// Flushed blocks marked for preferred reuse (free-on-written).
+    #[serde(default)]
+    pub standby_marks: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -630,6 +667,9 @@ mod tests {
             ram_defer_write: true,
             ram_write_pct: 40,
             ram_defer_latency_secs: 30,
+            ram_flush_mode: RamFlushMode::Buffer,
+            ram_flush_ignore_idle: true,
+            ram_free_on_written: true,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: SetupConfig = serde_json::from_str(&json).unwrap();

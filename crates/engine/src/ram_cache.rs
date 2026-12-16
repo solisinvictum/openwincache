@@ -200,6 +200,10 @@ struct Shard {
     dirty_slots: HashSet<u32>,
     /// Maximum number of dirty slots (0 = deferred writes disabled).
     dirty_cap: usize,
+    /// Free-on-written: `(slot, gen)` of slots whose deferred data was flushed; they are reused
+    /// before the S3-FIFO queues are consulted. Stale entries (generation changed, slot dirty
+    /// again) are skipped.
+    standby: VecDeque<(u32, u32)>,
 }
 
 impl Shard {
@@ -230,7 +234,34 @@ impl Shard {
             block_size,
             dirty_slots: HashSet::new(),
             dirty_cap: 0,
+            standby: VecDeque::new(),
         }
+    }
+
+    /// Marks clean slot `s` as preferred for reuse (free-on-written).
+    fn push_standby(&mut self, s: u32) {
+        let g = self.slots[s as usize].gen;
+        self.standby.push_back((s, g));
+        while self.standby.len() > self.slots.len() {
+            self.standby.pop_front();
+        }
+    }
+
+    /// Evicts the oldest still-valid standby slot and returns it.
+    fn take_standby(&mut self) -> Option<u32> {
+        while let Some((s, g)) = self.standby.pop_front() {
+            let sl = &self.slots[s as usize];
+            if sl.gen != g || sl.dirty != 0 || sl.queue == Queue::Free {
+                continue;
+            }
+            let q = if sl.queue == Queue::Small { &mut self.small } else { &mut self.main };
+            if let Some(pos) = q.iter().position(|&x| x == s) {
+                q.remove(pos);
+            }
+            self.evict_slot(s, false);
+            return Some(s);
+        }
+        None
     }
 
     /// Marks `mask` dirty (and valid) in slot `s`; returns true if the slot was clean before.
@@ -297,6 +328,9 @@ impl Shard {
     fn alloc_slot(&mut self) -> Option<(u32, bool)> {
         if let Some(s) = self.free.pop() {
             return Some((s, false));
+        }
+        if let Some(s) = self.take_standby() {
+            return Some((s, true));
         }
         let mut budget = self.slots.len() * 4 + 8;
         while budget > 0 {
@@ -410,6 +444,8 @@ pub struct RamCacheStats {
     pub flush_errors: AtomicU64,
     /// Dirty bytes dropped by UNMAP.
     pub discarded_bytes: AtomicU64,
+    /// Flushed slots marked for preferred reuse (free-on-written).
+    pub standby_marks: AtomicU64,
 }
 
 /// Dirty sectors of one block captured for a flush ([`RamCache::flush_snapshot`]).
@@ -443,6 +479,10 @@ pub struct RamCache {
     /// Signalled whenever a dirty slot becomes clean.
     space: (Mutex<()>, Condvar),
     created: Instant,
+    /// Free-on-written: flushed slots are reused first.
+    free_on_written: AtomicBool,
+    /// Time of the last foreground read or write (`now_ms`), for idle detection.
+    last_io_ms: AtomicU64,
 }
 
 /// `(touched, full)` sector masks for the block-relative byte range `off..off+len`.
@@ -523,6 +563,8 @@ impl RamCache {
             dirty_cap_total: AtomicUsize::new(0),
             space: (Mutex::new(()), Condvar::new()),
             created: Instant::now(),
+            free_on_written: AtomicBool::new(false),
+            last_io_ms: AtomicU64::new(0),
         })
     }
 
@@ -815,6 +857,27 @@ impl RamCache {
         self.created.elapsed().as_millis() as u64
     }
 
+    /// Enables or disables free-on-written (flushed blocks are reused first).
+    pub fn set_free_on_written(&self, on: bool) {
+        self.free_on_written.store(on, Ordering::Relaxed);
+    }
+    pub fn free_on_written(&self) -> bool {
+        self.free_on_written.load(Ordering::Relaxed)
+    }
+
+    /// Records foreground I/O (cheap: the shared timestamp is only written when it moved).
+    #[inline]
+    pub fn note_io(&self) {
+        let now = self.now_ms();
+        if self.last_io_ms.load(Ordering::Relaxed) != now {
+            self.last_io_ms.store(now, Ordering::Relaxed);
+        }
+    }
+    /// Milliseconds since the last foreground I/O.
+    pub fn io_idle_ms(&self) -> u64 {
+        self.now_ms().saturating_sub(self.last_io_ms.load(Ordering::Relaxed))
+    }
+
     fn note_clean(&self) {
         self.dirty_total.fetch_sub(1, Ordering::SeqCst);
         let _g = self.space.0.lock();
@@ -935,6 +998,10 @@ impl RamCache {
         }
         // Remaining dirty sectors keep their original age.
         if sh.clear_dirty(snap.slot, snap.mask) {
+            if self.free_on_written() {
+                sh.push_standby(snap.slot);
+                self.stats.standby_marks.fetch_add(1, Ordering::Relaxed);
+            }
             self.note_clean();
         }
         true

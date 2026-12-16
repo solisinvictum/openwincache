@@ -7,7 +7,7 @@ use crate::journal::WriteBackJournal;
 use crate::ram_cache::{
     max_ram_cache_bytes, FlushSnap, RamCache, WriteToken, MAX_WRITE_PCT, MIN_RAM_CACHE_BYTES, MIN_WRITE_PCT, SECTOR,
 };
-use crate::ram_flusher::{RamFlusher, RamFlusherCtl, Tick};
+use crate::ram_flusher::{flush_plan, FlushInput, RamFlushMode, RamFlusher, RamFlusherCtl, Tick, IDLE_AFTER_MS};
 use crate::rules::{
     query_file_extents, scan_prewarm_candidates, PrewarmSource, RuleAction, RuleEngine,
 };
@@ -206,6 +206,12 @@ pub struct EngineConfig {
     pub ram_write_pct: u8,
     /// Target age of deferred data before it is flushed (1 s ..= [`MAX_RAM_DEFER_LATENCY`]).
     pub ram_defer_latency: Duration,
+    /// When deferred writes are flushed.
+    pub ram_flush_mode: RamFlushMode,
+    /// Intelligent/Buffer: threshold flushes also while the disk is busy.
+    pub ram_flush_ignore_idle: bool,
+    /// Flushed blocks are reused first (free-on-written).
+    pub ram_free_on_written: bool,
 }
 
 /// Default write share of the L1 for deferred writes.
@@ -237,6 +243,9 @@ impl Default for EngineConfig {
             ram_defer_write: false,
             ram_write_pct: DEFAULT_RAM_WRITE_PCT,
             ram_defer_latency: DEFAULT_RAM_DEFER_LATENCY,
+            ram_flush_mode: RamFlushMode::default(),
+            ram_flush_ignore_idle: false,
+            ram_free_on_written: false,
         }
     }
 }
@@ -307,6 +316,13 @@ pub struct CacheEngine {
     ram: Option<RamCache>,
     /// Flush latency of deferred writes (only meaningful when the L1 has deferred writes enabled).
     ram_defer_latency: Duration,
+    ram_flush_mode: RamFlushMode,
+    ram_flush_ignore_idle: bool,
+    /// Start of the current latency interval (`RamCache::now_ms`), restarted after each
+    /// interval flush.
+    ram_period_start_ms: AtomicU64,
+    /// Interval between two RAM flusher ticks.
+    ram_tick: Duration,
     ram_flusher_ctl: Arc<RamFlusherCtl>,
     ram_flusher: Mutex<Option<RamFlusher>>,
     /// Last flush round failed (writers then skip waiting for space).
@@ -359,6 +375,18 @@ pub enum L1HookPoint {
 }
 #[cfg(feature = "test-hooks")]
 pub type L1Hook = Arc<dyn Fn(L1HookPoint, u64) + Send + Sync>;
+
+/// Parses a flush mode name (case-insensitive, `Idle` accepted for `IdleFlush`).
+pub fn parse_flush_mode(s: &str) -> Option<RamFlushMode> {
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "native" => RamFlushMode::Native,
+        "intelligent" => RamFlushMode::Intelligent,
+        "idle" | "idleflush" | "idle-flush" => RamFlushMode::IdleFlush,
+        "buffer" => RamFlushMode::Buffer,
+        "average" => RamFlushMode::Average,
+        _ => return None,
+    })
+}
 
 fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
@@ -649,11 +677,21 @@ impl CacheEngine {
         let write_pct = env_u64("OWC_RAM_WRITE_PCT")
             .map_or(cfg.ram_write_pct, |v| v.min(100) as u8)
             .clamp(MIN_WRITE_PCT, MAX_WRITE_PCT);
+        // `OWC_RAM_FLUSH_MODE` (Native/Intelligent/IdleFlush/Buffer/Average, case-insensitive),
+        // `OWC_RAM_FLUSH_IGNORE_IDLE` and `OWC_RAM_FREE_ON_WRITTEN` (0/1) override the config.
+        let flush_mode = std::env::var("OWC_RAM_FLUSH_MODE")
+            .ok()
+            .and_then(|v| parse_flush_mode(&v))
+            .unwrap_or(cfg.ram_flush_mode);
+        let ignore_idle = env_u64("OWC_RAM_FLUSH_IGNORE_IDLE").map_or(cfg.ram_flush_ignore_idle, |v| v != 0);
+        let free_on_written = env_u64("OWC_RAM_FREE_ON_WRITTEN").map_or(cfg.ram_free_on_written, |v| v != 0);
         if defer {
             if let Some(l1) = ram.as_ref() {
                 l1.enable_defer(write_pct);
+                l1.set_free_on_written(free_on_written);
             }
         }
+        let ram_tick = (latency / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
 
         let ckpt_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let engine = Arc::new(CacheEngine {
@@ -705,6 +743,10 @@ impl CacheEngine {
             iscsi_sessions: AtomicUsize::new(0),
             ram,
             ram_defer_latency: latency,
+            ram_flush_mode: flush_mode,
+            ram_flush_ignore_idle: ignore_idle,
+            ram_period_start_ms: AtomicU64::new(0),
+            ram_tick,
             ram_flusher_ctl: Arc::new(RamFlusherCtl::default()),
             ram_flusher: Mutex::new(None),
             ram_flush_failing: AtomicBool::new(false),
@@ -714,8 +756,10 @@ impl CacheEngine {
 
         if engine.ram.as_ref().is_some_and(|l1| l1.defer_enabled()) {
             let eng_w = Arc::downgrade(&engine);
-            let interval = (latency / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
-            let f = RamFlusher::start(engine.ram_flusher_ctl.clone(), interval, move || {
+            if let Some(l1) = engine.ram.as_ref() {
+                engine.ram_period_start_ms.store(l1.now_ms(), Ordering::Relaxed);
+            }
+            let f = RamFlusher::start(engine.ram_flusher_ctl.clone(), ram_tick, move || {
                 let Some(eng) = eng_w.upgrade() else { return Tick::Exit };
                 if eng.shut_down.load(Ordering::SeqCst) {
                     return Tick::Exit;
@@ -1046,6 +1090,7 @@ impl CacheEngine {
         let Some(l1) = self.ram.as_ref() else {
             return self.read_lower(offset, buf);
         };
+        l1.note_io();
         if buf.is_empty() {
             return Ok(());
         }
@@ -1558,6 +1603,7 @@ impl CacheEngine {
         let Some(l1) = self.ram.as_ref() else {
             return self.write_lower(offset, data, fua);
         };
+        l1.note_io();
         if data.is_empty() {
             return Ok(());
         }
@@ -1739,8 +1785,26 @@ impl CacheEngine {
         if l1.dirty_total() == 0 {
             return Tick::Idle;
         }
-        match self.l1_flush_round(l1, false, false) {
+        let now = l1.now_ms();
+        let plan = flush_plan(&FlushInput {
+            mode: self.ram_flush_mode,
+            dirty: l1.dirty_total(),
+            cap: l1.dirty_cap_total(),
+            now_ms: now,
+            period_start_ms: self.ram_period_start_ms.load(Ordering::Relaxed),
+            latency_ms: self.ram_defer_latency.as_millis() as u64,
+            idle: l1.io_idle_ms() >= IDLE_AFTER_MS,
+            ignore_idle: self.ram_flush_ignore_idle,
+            tick_ms: self.ram_tick.as_millis() as u64,
+        });
+        if plan.count == 0 {
+            return Tick::Idle;
+        }
+        match self.l1_flush_round(l1, Some(plan.count), false) {
             Ok(n) => {
+                if plan.period_due {
+                    self.ram_period_start_ms.store(now, Ordering::Relaxed);
+                }
                 self.ram_flush_failing.store(false, Ordering::Relaxed);
                 if n == 0 {
                     Tick::Idle
@@ -1756,21 +1820,17 @@ impl CacheEngine {
     }
 
     /// Flushes dirty L1 blocks to the lower tier of the current cache mode (SSD journal in
-    /// write-back, HDD in write-through): all of them with `all`, otherwise those whose deferred
-    /// data reached the latency plus, while the write space is at least 3/4 full, the oldest ones
-    /// down to 1/2. Each run of contiguous blocks is snapshotted and written under its write gates
+    /// write-back, HDD in write-through): all of them with `oldest == None`, otherwise the
+    /// `oldest` blocks with the oldest deferred data (the count comes from [`flush_plan`]). Each run of contiguous blocks is snapshotted and written under its write gates
     /// (unless `gates_held`: the caller holds all gates); dirty bits are cleared only after the
     /// durability barrier and only if unchanged. Returns the number of blocks cleaned.
-    fn l1_flush_round(&self, l1: &RamCache, all: bool, gates_held: bool) -> io::Result<usize> {
+    fn l1_flush_round(&self, l1: &RamCache, oldest: Option<usize>, gates_held: bool) -> io::Result<usize> {
         let mut cands = l1.dirty_blocks();
-        if !all {
-            let now = l1.now_ms();
-            let lat = self.ram_defer_latency.as_millis() as u64;
-            let cap = l1.dirty_cap_total();
-            cands.sort_unstable_by_key(|c| c.1);
-            let due = cands.iter().take_while(|c| now.saturating_sub(c.1) >= lat).count();
-            let urgent = if cands.len() * 4 >= cap * 3 { cands.len() - cap / 2 } else { 0 };
-            cands.truncate(due.max(urgent));
+        if let Some(k) = oldest {
+            if k < cands.len() {
+                cands.select_nth_unstable_by_key(k, |c| c.1);
+                cands.truncate(k);
+            }
         }
         if cands.is_empty() {
             return Ok(0);
@@ -1905,7 +1965,7 @@ impl CacheEngine {
             if l1.dirty_total() == 0 {
                 return Ok(());
             }
-            self.l1_flush_round(l1, true, true)?;
+            self.l1_flush_round(l1, None, true)?;
         }
         if l1.dirty_total() == 0 {
             Ok(())
@@ -2881,6 +2941,9 @@ impl CacheEngine {
                 sync_fallbacks: l1.stats.sync_fallbacks.load(Ordering::Relaxed),
                 backpressure_waits: l1.stats.backpressure_waits.load(Ordering::Relaxed),
                 discarded_bytes: l1.stats.discarded_bytes.load(Ordering::Relaxed),
+                flush_mode: l1.defer_enabled().then_some(self.ram_flush_mode),
+                free_on_written: l1.defer_enabled() && l1.free_on_written(),
+                standby_marks: l1.stats.standby_marks.load(Ordering::Relaxed),
             }),
         }
     }
