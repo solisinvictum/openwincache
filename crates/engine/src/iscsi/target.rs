@@ -268,18 +268,22 @@ impl SessionTable {
     }
 }
 
-/// Connections per session (MC/S) used unless `OWC_ISCSI_MAX_CONNS` overrides it. The Microsoft
-/// initiator drains one loopback connection at well under 1 GB/s, so several connections are
-/// needed for SSD-speed cache hits; see the connection-count measurements in the MC/S PR.
-pub const DEFAULT_MAX_CONNECTIONS: u32 = 4;
+/// Default connections per session (MC/S) when `OWC_ISCSI_MAX_CONNS` is not set: one per four
+/// logical CPUs, 2..=8. The Microsoft initiator drains a single loopback connection at well under
+/// 1 GB/s, so SSD-speed cache hits need several; on a 32-thread CPU sequential reads scaled
+/// linearly up to 8 connections (see the connection-count measurements in the MC/S PR).
+pub fn default_max_connections() -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (cpus / 4).clamp(2, 8) as u32
+}
 
 /// Maximum connections per session: `OWC_ISCSI_MAX_CONNS` (1..=16, 1 disables MC/S), else
-/// [`DEFAULT_MAX_CONNECTIONS`]. Shared by the target and the service login.
+/// [`default_max_connections`]. Shared by the target and the service login.
 pub fn max_connections_setting() -> u32 {
     std::env::var("OWC_ISCSI_MAX_CONNS")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(DEFAULT_MAX_CONNECTIONS, |n| n.clamp(1, 16))
+        .map_or_else(default_max_connections, |n| n.clamp(1, 16))
 }
 
 pub struct IscsiTargetServer {
@@ -403,9 +407,13 @@ impl Drop for IscsiTargetServer {
     }
 }
 
-/// Default number of read worker threads per connection (override: `OWC_ISCSI_READ_WORKERS`;
-/// `0` serves READs inline on the connection thread, i.e. strictly serial like before).
-const DEFAULT_READ_WORKERS: usize = 8;
+/// Read worker threads of a session, split across its connections when `OWC_ISCSI_READ_WORKERS`
+/// is not set. More in total made 4K random reads slower (64 workers with 8 connections halved
+/// QD32 IOPS compared with 32).
+const SESSION_READ_WORKERS: usize = 32;
+/// Bounds for the per-connection default.
+const MIN_READ_WORKERS: usize = 2;
+const MAX_READ_WORKERS: usize = 8;
 /// Upper bound for queued + running + unsent READs per connection before the receive loop blocks.
 const MAX_INFLIGHT_READS: usize = 32;
 /// READs up to this size are served inline when the pipeline is empty (QD1 latency); larger
@@ -414,13 +422,19 @@ const INLINE_READ_MAX: usize = 16 * 1024;
 /// Read buffers kept for reuse per connection.
 const MAX_FREE_BUFS: usize = 16;
 
+/// Read worker threads per connection: `OWC_ISCSI_READ_WORKERS` (`0` serves READs inline on the
+/// connection thread, i.e. strictly serial), else `SESSION_READ_WORKERS` split across the
+/// configured connections per session (8 with one connection, 4 with eight).
 fn read_workers_setting() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("OWC_ISCSI_READ_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(DEFAULT_READ_WORKERS, |n| n.min(64))
+            .map_or_else(
+                || (SESSION_READ_WORKERS / max_connections_setting() as usize).clamp(MIN_READ_WORKERS, MAX_READ_WORKERS),
+                |n| n.min(64),
+            )
     })
 }
 
