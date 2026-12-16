@@ -1245,6 +1245,11 @@ impl CacheEngine {
         self.ram.as_ref().is_some_and(|l1| l1.contains(block))
     }
 
+    /// Valid-sector mask of `block` in the RAM L1 (0 if not resident or no L1).
+    pub fn l1_valid_mask(&self, block: u64) -> u16 {
+        self.ram.as_ref().map_or(0, |l1| l1.valid_mask(block))
+    }
+
     #[cfg(feature = "test-hooks")]
     fn l1_hook_call(&self, point: L1HookPoint, block: u64) {
         let h = self.l1_hook.read().clone();

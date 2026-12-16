@@ -16,6 +16,11 @@ use std::time::Duration;
 const MIB: u64 = 1024 * 1024;
 const BS: u64 = 65536;
 
+/// The suite runs with `OWC_RAM_DEFER_SECS>0`, which forces deferred writes on in every engine.
+fn defer_forced() -> bool {
+    std::env::var("OWC_RAM_DEFER_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|v| v > 0)
+}
+
 fn defer_off() -> bool {
     // The suite may run with `OWC_RAM_DEFER_SECS=0`, which forces deferred writes off.
     std::env::var("OWC_RAM_DEFER_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()) == Some(0)
@@ -134,14 +139,27 @@ struct Oracle {
     acked: Vec<u64>,
     /// ... or one of these failed in-flight writes.
     inflight: Vec<Vec<u64>>,
+    /// No acknowledged write may be lost (no deferred writes, durable SSD journal): after a crash
+    /// a sector must hold `acked` or a failed in-flight generation.
+    strict: bool,
 }
 
 impl Oracle {
-    fn new(n: usize) -> Self {
-        Oracle { floor: vec![0; n], hist: vec![Vec::new(); n], acked: vec![0; n], inflight: vec![Vec::new(); n] }
+    fn new(n: usize, strict: bool) -> Self {
+        Oracle {
+            floor: vec![0; n],
+            hist: vec![Vec::new(); n],
+            acked: vec![0; n],
+            inflight: vec![Vec::new(); n],
+            strict,
+        }
     }
     fn after_crash_ok(&self, s: usize, got: u64) -> bool {
-        got == self.floor[s] || self.hist[s].contains(&got)
+        if self.strict {
+            got == self.acked[s] || self.inflight[s].contains(&got)
+        } else {
+            got == self.floor[s] || self.hist[s].contains(&got)
+        }
     }
     /// Observed content after a restart becomes the new durable baseline.
     fn rebase(&mut self, s: usize, got: u64) {
@@ -182,7 +200,9 @@ fn crash_fuzz_ex(mode: CacheMode, ssd_volatile: bool, seed: u64, iters: u64, def
     let hdd_bytes = 6 * MIB;
     let sectors = (hdd_bytes / 512) as usize;
     let (hdd, ssd) = devs(6, 2, ssd_volatile);
-    let mut o = Oracle::new(sectors);
+    // Deferred writes and a volatile SSD journal may lose acknowledged non-FUA writes.
+    // The suite may force deferred writes on via `OWC_RAM_DEFER_SECS` (then `defer=false` is not honored).
+    let mut o = Oracle::new(sectors, !defer && !ssd_volatile && !defer_forced());
     let mut rng = StdRng::seed_from_u64(seed);
     let mut gen_counter = 1u64;
 
@@ -209,9 +229,11 @@ fn crash_fuzz_ex(mode: CacheMode, ssd_volatile: bool, seed: u64, iters: u64, def
                 });
             assert!(
                 o.after_crash_ok(s, got),
-                "iter {iter}: LBA {s} holds gen {got}, floor {} hist {:?}",
+                "iter {iter}: LBA {s} holds gen {got}, floor {} hist {:?} acked {} inflight {:?}",
                 o.floor[s],
-                o.hist[s]
+                o.hist[s],
+                o.acked[s],
+                o.inflight[s]
             );
             o.rebase(s, got);
         }
@@ -299,7 +321,14 @@ fn crash_fuzz_ex(mode: CacheMode, ssd_volatile: bool, seed: u64, iters: u64, def
     for s in 0..sectors {
         let got = verify_sector(s as u64, &disk[s * 512..(s + 1) * 512])
             .unwrap_or_else(|| panic!("final: corrupted sector at LBA {s}"));
-        assert!(o.after_crash_ok(s, got), "final: LBA {s} holds gen {got}, floor {} hist {:?}", o.floor[s], o.hist[s]);
+        assert!(
+            o.after_crash_ok(s, got),
+            "final: LBA {s} holds gen {got}, floor {} hist {:?} acked {} inflight {:?}",
+            o.floor[s],
+            o.hist[s],
+            o.acked[s],
+            o.inflight[s]
+        );
     }
 }
 
@@ -408,7 +437,8 @@ fn background_flusher_cleans_by_age() {
         assert!(t0.elapsed() < Duration::from_secs(10), "flusher did not clean");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(t0.elapsed() >= Duration::from_millis(500), "flushed before the latency");
+    // Latency is 1 s; allow some slack for timer granularity.
+    assert!(t0.elapsed() >= Duration::from_millis(900), "flushed before the latency");
     // Write-through: the data is on the HDD and durable.
     assert_eq!(&hdd.snapshot_committed()[..d.len()], &d[..]);
     let t = eng.telemetry();
@@ -586,6 +616,10 @@ fn unmap_over_dirty_data() {
     // Fully unmapped sectors must not resurrect the deferred data later.
     let disk = hdd.snapshot_committed();
     assert_ne!(&disk[4096..12_288], &d[4096..12_288]);
+    // Reads of the unmapped range match the lower tier (no stale overlay or cache hit).
+    assert_eq!(&r[4096..12_288], &disk[4096..12_288]);
+    assert_eq!(&r[12_288..12_388], &disk[12_288..12_388]);
+    assert_eq!(&read_all(&eng, 0, d.len())[..], &disk[..d.len()]);
     eng.shutdown().unwrap();
 }
 
@@ -702,6 +736,11 @@ mod interleave {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(eng.l1_dirty_bytes(), 0);
         assert!(eng.telemetry().ram.dirty_bytes == 0);
+        // The flusher's clean step must not re-install the block, and reads match the lower tier.
+        assert_eq!(eng.l1_valid_mask(blk), 0, "flusher resurrected the unmapped block in the L1");
+        let disk = hdd.snapshot_committed();
+        let lo = (blk * BS) as usize;
+        assert_eq!(read_all(&eng, blk * BS, BS as usize), &disk[lo..lo + BS as usize]);
         eng.shutdown().unwrap();
     }
 

@@ -109,6 +109,10 @@ impl RamFlusher {
     /// Stops the thread and waits for it (unless called from the flusher thread itself, which can
     /// happen when the tick held the last engine reference).
     pub fn stop(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
         self.ctl.stop();
         if let Some(t) = self.thread.take() {
             if t.thread().id() != std::thread::current().id() {
@@ -119,8 +123,10 @@ impl RamFlusher {
 }
 
 impl Drop for RamFlusher {
+    // Joins too, so no tick keeps writing to the lower tiers after the owner is gone
+    // (Drop simulates a crash in the tests).
     fn drop(&mut self) {
-        self.ctl.stop();
+        self.stop_and_join();
     }
 }
 
