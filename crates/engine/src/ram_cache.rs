@@ -82,6 +82,14 @@ impl Region {
         Region::Heap(vec![0u8; len].into_boxed_slice())
     }
 
+    /// Heap allocation that returns `None` instead of aborting when memory is short.
+    fn try_heap(len: usize) -> Option<Region> {
+        let mut v: Vec<u8> = Vec::new();
+        v.try_reserve_exact(len).ok()?;
+        v.resize(len, 0);
+        Some(Region::Heap(v.into_boxed_slice()))
+    }
+
     /// Allocates `len` bytes. With `lock`, the pages are committed and locked into physical
     /// memory (`VirtualLock`); returns `None` if locking fails.
     #[cfg(windows)]
@@ -90,7 +98,7 @@ impl Region {
             VirtualAlloc, VirtualFree, VirtualLock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
         };
         if !lock {
-            return Some(Region::heap(len));
+            return Region::try_heap(len);
         }
         // SAFETY: plain allocation call; the result is checked for null before use.
         let p = unsafe { VirtualAlloc(None, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
@@ -108,7 +116,7 @@ impl Region {
 
     #[cfg(not(windows))]
     fn alloc(len: usize, _lock: bool) -> Option<Region> {
-        Some(Region::heap(len))
+        Region::try_heap(len)
     }
 
     fn is_locked(&self) -> bool {
@@ -324,7 +332,11 @@ pub struct RamCache {
     block_size: usize,
     shards: Box<[RwLock<Shard>]>,
     gates: Box<[Mutex<()>]>,
+    /// Fill fence. Odd while a bulk operation (clear, large invalidation) is scanning the shards;
+    /// fills captured before or during a scan are rejected.
     epoch: AtomicU64,
+    /// Serializes bulk operations so the epoch parity stays meaningful.
+    bulk: Mutex<()>,
     capacity_bytes: u64,
     locked: AtomicBool,
     pub stats: RamCacheStats,
@@ -391,6 +403,7 @@ impl RamCache {
             shards: shards.into_boxed_slice(),
             gates: (0..GATE_COUNT).map(|_| Mutex::new(())).collect(),
             epoch: AtomicU64::new(0),
+            bulk: Mutex::new(()),
             capacity_bytes: (per * nshards * block_size) as u64,
             locked: AtomicBool::new(locked),
             stats: RamCacheStats::default(),
@@ -432,7 +445,7 @@ impl RamCache {
             if b1 < b0 {
                 continue;
             }
-            if b1 - b0 + 1 >= GATE_COUNT as u64 {
+            if b1 - b0 >= GATE_COUNT as u64 - 1 {
                 all = true;
                 break;
             }
@@ -486,7 +499,7 @@ impl RamCache {
             return false;
         }
         let mut sh = self.shard(block).write();
-        if self.epoch.load(Ordering::SeqCst) != epoch0 || !still_current() {
+        if epoch0 & 1 != 0 || self.epoch.load(Ordering::SeqCst) != epoch0 || !still_current() {
             self.stats.fill_rejects.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -597,6 +610,7 @@ impl RamCache {
             }
             return;
         }
+        let _bulk = self.bulk.lock();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         for shard in self.shards.iter() {
             let mut sh = shard.write();
@@ -615,6 +629,7 @@ impl RamCache {
 
     /// Drops every clean entry and fences in-flight fills.
     pub fn clear(&self) {
+        let _bulk = self.bulk.lock();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         for shard in self.shards.iter() {
             let mut sh = shard.write();
@@ -679,10 +694,14 @@ pub fn physical_memory_bytes() -> u64 {
     }
 }
 
-/// Largest L1 size allowed for this machine: half the physical memory (unknown: no limit).
+/// L1 size limit when the physical memory cannot be determined.
+pub const FALLBACK_MAX_RAM_CACHE_BYTES: u64 = 4 << 30;
+
+/// Largest L1 size allowed for this machine: half the physical memory, or
+/// [`FALLBACK_MAX_RAM_CACHE_BYTES`] if that is unknown.
 pub fn max_ram_cache_bytes() -> u64 {
     match physical_memory_bytes() {
-        0 => u64::MAX,
+        0 => FALLBACK_MAX_RAM_CACHE_BYTES,
         p => p / 2,
     }
 }
@@ -819,6 +838,22 @@ mod tests {
         }
         let kept = (0..8u64).filter(|&h| c.try_read(h, 0, &mut b)).count();
         assert!(kept >= 6, "hot set evicted by scan: kept {kept}");
+    }
+
+    #[test]
+    fn fill_captured_during_bulk_scan_is_rejected() {
+        let c = small_cache(4);
+        // Simulate a reader that sampled the epoch while a bulk scan was running.
+        c.epoch.fetch_add(1, Ordering::SeqCst);
+        let mid = c.epoch();
+        assert!(!c.fill(1, 0, &pat(1, 0), mid, || true));
+        c.epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(c.fill(1, 0, &pat(1, 0), c.epoch(), || true));
+    }
+
+    #[test]
+    fn huge_capacity_fails_gracefully() {
+        assert!(RamCache::try_build(1 << 62, BS, false).is_none());
     }
 
     #[test]
