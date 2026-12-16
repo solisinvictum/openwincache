@@ -332,3 +332,51 @@ fn l1_hits_keep_l2_learning() {
     assert_eq!(t.cache_used_bytes, 16 * MIB, "L2 did not learn the hot sequential set");
     eng.shutdown().unwrap();
 }
+
+/// Throughput of concurrent 4 KiB random reads with and without L1 (run with --ignored).
+#[test]
+#[ignore]
+fn bench_l1_concurrent_4k_reads() {
+    for (ram, threads) in [(0u64, 1usize), (128, 1), (0, 32), (128, 32), (0, 128), (128, 128)] {
+        let (_h, _s, eng) = mk(256, 128, ram, CacheMode::WriteThrough);
+        let span = 64 * MIB;
+        let mut b = vec![0u8; 65536];
+        for off in (0..span).step_by(65536) {
+            eng.read(off, &mut b).unwrap();
+            eng.read(off, &mut b).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ops = Arc::new(AtomicU64::new(0));
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let (eng, stop, ops) = (eng.clone(), stop.clone(), ops.clone());
+                std::thread::spawn(move || {
+                    let mut r = rand::rngs::StdRng::seed_from_u64(t as u64);
+                    let mut buf = vec![0u8; 4096];
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let off = r.gen_range(0..span / 4096) * 4096;
+                        eng.read(off, &mut buf).unwrap();
+                        n += 1;
+                    }
+                    ops.fetch_add(n, Ordering::Relaxed);
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        for h in hs {
+            h.join().unwrap();
+        }
+        let t = eng.telemetry();
+        println!(
+            "BENCH ram={ram} threads={threads} kiops={:.0} ram_hits={} read_hits={} misses={}",
+            ops.load(Ordering::Relaxed) as f64 / 2000.0,
+            t.ram.hits,
+            t.read_hits,
+            t.read_misses
+        );
+        eng.shutdown().unwrap();
+    }
+}
