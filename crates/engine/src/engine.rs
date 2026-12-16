@@ -2134,12 +2134,14 @@ impl CacheEngine {
     /// Skips redundant `hdd.flush()` calls when no dirty journal records or unflushed write-through
     /// writes exist.
     pub fn flush_all_dirty(&self) -> io::Result<()> {
-        // Deferred writes first: block writes and UNMAPs while the L1 is drained.
-        if let Some(l1) = self.ram.as_ref().filter(|l1| l1.dirty_total() > 0) {
-            let _gates = l1.lock_gates(0, u64::MAX / 2);
-            self.l1_drain_locked()?;
-        }
-        self.flush_journal_all()
+        // Deferred writes first: block writes and UNMAPs while the L1 is drained. The gates are
+        // taken before looking at the dirty count, so a writer that is between its checks and
+        // marking its blocks dirty finishes first and is drained too.
+        let _gates = self.ram.as_ref().filter(|l1| l1.defer_enabled()).map(|l1| l1.lock_gates(0, u64::MAX / 2));
+        let drained = if _gates.is_some() { self.l1_drain_locked() } else { Ok(()) };
+        // The journal is drained even if the L1 drain failed; the first error is reported.
+        let journal = self.flush_journal_all();
+        drained.and(journal)
     }
 
     /// Drains the write-back journal (and pending write-through writes) to the HDD.

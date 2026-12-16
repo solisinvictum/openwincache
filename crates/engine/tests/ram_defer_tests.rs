@@ -527,6 +527,43 @@ fn flush_error_keeps_data_dirty() {
     eng.shutdown().unwrap();
 }
 
+/// A failed L1 drain must not skip the write-back journal drain (the HDD is fine, the L1 flush
+/// into the SSD journal fails).
+#[test]
+fn flush_all_dirty_drains_journal_even_if_l1_drain_fails() {
+    if skip() {
+        return;
+    }
+    let (hdd, ssd) = devs(32, 16, false);
+    let eng = open(&hdd, &ssd, cfg(CacheMode::WriteBack, false, 25));
+    let j = pattern(11, 256 * 1024);
+    eng.write(0, &j, false).unwrap();
+    eng.pause_flusher(true);
+    eng.shutdown().unwrap();
+    drop(eng);
+    // Reopen with deferral; put journal data and deferred data side by side.
+    let eng = open(&hdd, &ssd, cfg(CacheMode::WriteBack, true, 25));
+    eng.pause_flusher(true);
+    let big = pattern(14, 40 * MIB as usize);
+    // Larger than half the write space: goes to the journal synchronously.
+    eng.write(8 * MIB, &big[..20 * MIB as usize], false).unwrap();
+    assert!(eng.telemetry().dirty_bytes > 0, "journal should hold data");
+    let a = pattern(13, 128 * 1024);
+    eng.write(4 * MIB, &a, false).unwrap();
+    assert!(eng.l1_dirty_bytes() > 0);
+    ssd.faults().fail_after_writes(0);
+    assert!(eng.flush_all_dirty().is_err());
+    ssd.faults().revive();
+    eng.flush_all_dirty().unwrap();
+    assert_eq!(eng.l1_dirty_bytes(), 0);
+    assert_eq!(eng.telemetry().dirty_bytes, 0, "journal must be drained");
+    let disk = hdd.snapshot_committed();
+    assert_eq!(&disk[..j.len()], &j[..]);
+    assert_eq!(&disk[4 * MIB as usize..4 * MIB as usize + a.len()], &a[..]);
+    assert_eq!(&disk[8 * MIB as usize..28 * MIB as usize], &big[..20 * MIB as usize]);
+    eng.shutdown().unwrap();
+}
+
 /// UNMAP drops fully covered dirty sectors; partially covered ones keep the written bytes.
 #[test]
 fn unmap_over_dirty_data() {
