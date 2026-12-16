@@ -448,7 +448,9 @@ pub struct RamCache {
 /// `(touched, full)` sector masks for the block-relative byte range `off..off+len`.
 #[inline]
 fn sector_masks(off: usize, len: usize) -> (u16, u16) {
-    debug_assert!(len > 0);
+    if len == 0 {
+        return (0, 0);
+    }
     let first = off / SECTOR;
     let last = (off + len - 1) / SECTOR;
     let mut touched = 0u16;
@@ -577,6 +579,12 @@ impl RamCache {
     /// True if `block` has an entry (valid or not).
     pub fn contains(&self, block: u64) -> bool {
         self.shard(block).read().map.contains_key(&block)
+    }
+
+    /// Valid-sector mask of `block` (0 if not resident).
+    pub fn valid_mask(&self, block: u64) -> u16 {
+        let sh = self.shard(block).read();
+        sh.map.get(&block).map_or(0, |&s| sh.slots[s as usize].valid)
     }
 
     /// Copies `buf.len()` bytes at block-relative offset `off` of `block` into `buf` if every
@@ -833,8 +841,16 @@ impl RamCache {
     /// without changing anything if the block would need a new dirty slot and the shard's write
     /// space is full (the caller then writes to the lower tier).
     pub fn write_deferred(&self, block: u64, off: usize, data: &[u8], bump: impl FnOnce()) -> bool {
-        debug_assert!(off % SECTOR == 0 && data.len() % SECTOR == 0 && !data.is_empty());
-        debug_assert!(off + data.len() <= self.block_size);
+        // Hard checks also in release: a misaligned or out-of-range deferred write would mark
+        // the wrong sectors dirty.
+        assert!(
+            off % SECTOR == 0
+                && data.len() % SECTOR == 0
+                && !data.is_empty()
+                && off + data.len() <= self.block_size,
+            "write_deferred: bad range off={off} len={}",
+            data.len()
+        );
         let (_, full) = sector_masks(off, data.len());
         let mut sh = self.shard(block).write();
         let s = match sh.map.get(&block).copied() {
@@ -917,10 +933,9 @@ impl RamCache {
         if sl.gen != snap.gen || sl.write_gen != snap.write_gen {
             return false;
         }
+        // Remaining dirty sectors keep their original age.
         if sh.clear_dirty(snap.slot, snap.mask) {
             self.note_clean();
-        } else {
-            sh.slots[snap.slot as usize].dirty_since = self.now_ms();
         }
         true
     }
@@ -934,9 +949,14 @@ impl RamCache {
             debug_assert!(sh.dirty_slots.is_empty(), "clear() with dirty data");
             let dropped = sh.dirty_slots.len();
             if dropped > 0 {
+                eprintln!("openwincache: ram cache clear() dropped {dropped} dirty blocks");
                 self.dirty_total.fetch_sub(dropped, Ordering::SeqCst);
             }
             sh.clear();
+            if dropped > 0 {
+                let _g = self.space.0.lock();
+                self.space.1.notify_all();
+            }
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
