@@ -368,17 +368,27 @@ impl RamCache {
         if capacity_bytes < MIN_RAM_CACHE_BYTES {
             return None;
         }
-        let mut want = capacity_bytes;
         if lock_memory {
+            // Never lock memory the rest of the system needs right now.
+            let mut want = match available_memory_bytes() {
+                0 => capacity_bytes,
+                avail => capacity_bytes.min(avail.saturating_sub(LOCK_RESERVE_BYTES)),
+            };
+            let base = working_set_limits();
             while want >= MIN_RAM_CACHE_BYTES {
-                if let Some(rc) = Self::try_build(want, block_size, true) {
-                    return Some(rc);
+                if base.is_some_and(|b| raise_working_set(b, want)) {
+                    if let Some(rc) = Self::try_build(want, block_size, true) {
+                        return Some(rc);
+                    }
+                }
+                // Each attempt raises the limits from the original values, not cumulatively.
+                if let Some(b) = base {
+                    restore_working_set(b);
                 }
                 want /= 2;
             }
-            want = capacity_bytes;
         }
-        Self::try_build(want, block_size, false)
+        Self::try_build(capacity_bytes, block_size, false)
     }
 
     fn try_build(capacity_bytes: u64, block_size: usize, lock: bool) -> Option<RamCache> {
@@ -389,9 +399,6 @@ impl RamCache {
         let nshards = (total_slots / TARGET_SLOTS_PER_SHARD).clamp(1, MAX_SHARDS);
         let per = total_slots / nshards;
         let shard_bytes = per.checked_mul(block_size)?;
-        if lock && !raise_working_set((shard_bytes as u64) * nshards as u64) {
-            return None;
-        }
         let mut shards = Vec::with_capacity(nshards);
         for _ in 0..nshards {
             let region = Region::alloc(shard_bytes, lock)?;
@@ -640,40 +647,83 @@ impl RamCache {
     }
 }
 
-/// Raises the process working-set limits so `extra` bytes can be locked.
+/// Physical memory left free when locking the L1 (the lock size is capped to
+/// available memory minus this).
+const LOCK_RESERVE_BYTES: u64 = 2 << 30;
+
+/// Process working-set limits (min, max, flags) as found before raising them.
+#[derive(Clone, Copy)]
+struct WsLimits {
+    min: usize,
+    max: usize,
+    flags: u32,
+}
+
 #[cfg(windows)]
-fn raise_working_set(extra: u64) -> bool {
-    use windows::Win32::System::Memory::{
-        GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-        QUOTA_LIMITS_HARDWS_MIN_DISABLE,
-    };
+fn working_set_limits() -> Option<WsLimits> {
+    use windows::Win32::System::Memory::GetProcessWorkingSetSizeEx;
     use windows::Win32::System::Threading::GetCurrentProcess;
+    let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: out-pointers reference live locals; the pseudo handle needs no closing.
+    let ok = unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags) }.as_bool();
+    ok.then_some(WsLimits { min, max, flags })
+}
+
+#[cfg(windows)]
+fn set_working_set(min: usize, max: usize, flags: u32) -> bool {
+    use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain call on the current-process pseudo handle.
+    unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, SETPROCESSWORKINGSETSIZEEX_FLAGS(flags)) }.is_ok()
+}
+
+/// Raises the working-set limits from `base` so `extra` bytes can be locked.
+#[cfg(windows)]
+fn raise_working_set(base: WsLimits, extra: u64) -> bool {
+    use windows::Win32::System::Memory::{QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE};
     let Ok(extra) = usize::try_from(extra) else {
         return false;
     };
-    let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
-    // SAFETY: out-pointers reference live locals; the pseudo handle needs no closing.
-    unsafe {
-        let h = GetCurrentProcess();
-        if !GetProcessWorkingSetSizeEx(h, &mut min, &mut max, &mut flags).as_bool() {
-            return false;
-        }
-        let headroom = 64 * 1024 * 1024usize;
-        let new_min = min.saturating_add(extra).saturating_add(headroom);
-        let new_max = max.max(new_min.saturating_add(headroom));
-        SetProcessWorkingSetSizeEx(
-            h,
-            new_min,
-            new_max,
-            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-        )
-        .is_ok()
-    }
+    let headroom = 64 * 1024 * 1024usize;
+    let new_min = base.min.saturating_add(extra).saturating_add(headroom);
+    let new_max = base.max.max(new_min.saturating_add(headroom));
+    set_working_set(new_min, new_max, (QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE).0)
+}
+
+#[cfg(windows)]
+fn restore_working_set(base: WsLimits) {
+    let _ = set_working_set(base.min, base.max, base.flags);
 }
 
 #[cfg(not(windows))]
-fn raise_working_set(_extra: u64) -> bool {
+fn working_set_limits() -> Option<WsLimits> {
+    Some(WsLimits { min: 0, max: 0, flags: 0 })
+}
+
+#[cfg(not(windows))]
+fn raise_working_set(_base: WsLimits, _extra: u64) -> bool {
     true
+}
+
+#[cfg(not(windows))]
+fn restore_working_set(_base: WsLimits) {}
+
+/// Physical memory currently available, in bytes (0 if unknown).
+pub fn available_memory_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut st = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        // SAFETY: `st` is a properly sized MEMORYSTATUSEX with `dwLength` set.
+        if unsafe { GlobalMemoryStatusEx(&mut st) }.is_ok() {
+            return st.ullAvailPhys;
+        }
+        0
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// Physical memory installed, in bytes (0 if unknown).
