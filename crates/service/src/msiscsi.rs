@@ -374,14 +374,20 @@ impl MsIscsiApi {
         };
         let iqn = wide(target_iqn);
         let portal = Self::portal(ip, port);
+        // Experimental MC/S: OWC_ISCSI_MAX_CONNS > 1 offers more connections per session.
+        let max_conns = std::env::var("OWC_ISCSI_MAX_CONNS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (2..=16).contains(n));
         let opts = IscsiLoginOptions {
             version: 0,
-            information_specified: 0,
+            // ISCSI_LOGIN_OPTIONS_MAXIMUM_CONNECTIONS
+            information_specified: if max_conns.is_some() { 0x0000_0004 } else { 0 },
             login_flags: 0,
             auth_type: 0,
             header_digest: 0,
             data_digest: 0,
-            maximum_connections: 1,
+            maximum_connections: max_conns.unwrap_or(1),
             default_time2_wait: 2,
             default_time2_retain: 0,
             username_length: 0,

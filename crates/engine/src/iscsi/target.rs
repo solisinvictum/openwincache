@@ -6,15 +6,51 @@ use crate::iscsi::scsi::{self, ScsiAction, STATUS_GOOD};
 use crate::iscsi::timing;
 use crate::iscsi::DEFAULT_TARGET_IQN;
 use parking_lot::{Condvar, Mutex};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 const CMD_WINDOW: u32 = 32;
+
+/// Sessions by TSIH; the value is the session-wide CmdSN counter shared by all connections.
+/// Entries are weak, so a session disappears once its last connection is gone.
+#[derive(Default)]
+struct SessionTable {
+    next_tsih: u16,
+    map: HashMap<u16, Weak<AtomicU32>>,
+}
+
+type Sessions = Arc<Mutex<SessionTable>>;
+
+impl SessionTable {
+    fn create(&mut self, initial_exp: u32) -> (u16, Arc<AtomicU32>) {
+        self.map.retain(|_, w| w.strong_count() > 0);
+        loop {
+            self.next_tsih = self.next_tsih.wrapping_add(1);
+            if self.next_tsih != 0 && !self.map.contains_key(&self.next_tsih) {
+                break;
+            }
+        }
+        let ctr = Arc::new(AtomicU32::new(initial_exp));
+        self.map.insert(self.next_tsih, Arc::downgrade(&ctr));
+        (self.next_tsih, ctr)
+    }
+    fn get(&self, tsih: u16) -> Option<Arc<AtomicU32>> {
+        self.map.get(&tsih).and_then(Weak::upgrade)
+    }
+}
+
+/// Maximum connections per session offered to the initiator (`OWC_ISCSI_MAX_CONNS`, default 1).
+fn max_conns_setting() -> u32 {
+    std::env::var("OWC_ISCSI_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(1, |n| n.clamp(1, 16))
+}
 
 pub struct IscsiTargetServer {
     addr: SocketAddr,
@@ -39,6 +75,7 @@ impl IscsiTargetServer {
         let iqn_c = target_iqn.clone();
         let active_streams: Arc<Mutex<Vec<(u64, TcpStream)>>> = Arc::new(Mutex::new(Vec::new()));
         let active_c = active_streams.clone();
+        let sessions: Sessions = Arc::new(Mutex::new(SessionTable::default()));
 
         let accept_thread = std::thread::Builder::new()
             .name("owc-iscsi-accept".into())
@@ -61,11 +98,12 @@ impl IscsiTargetServer {
                             let iqn = iqn_c.clone();
                             let addr_s = addr.to_string();
                             let active_rm = active_c.clone();
+                            let sess = sessions.clone();
                             workers.retain(|w| !w.is_finished());
                             if let Ok(j) = std::thread::Builder::new()
                                 .name("owc-iscsi-conn".into())
                                 .spawn(move || {
-                                    serve_connection(stream, eng, st, iqn, addr_s);
+                                    serve_connection(stream, eng, st, iqn, addr_s, sess);
                                     active_rm.lock().retain(|(id, _)| *id != conn_id);
                                 })
                             {
@@ -211,7 +249,10 @@ struct ReadQueue {
 ///   its own handle only when `inflight == 0`, i.e. when nobody else writes.
 struct ConnShared {
     stat_sn: AtomicU32,
+    /// Connection-local CmdSN counter, used until the connection belongs to a session.
     exp_cmd_sn: AtomicU32,
+    /// Session-wide CmdSN counter (MC/S), set once during login.
+    sess_cmd_sn: OnceLock<Arc<AtomicU32>>,
     tx: Mutex<TcpStream>,
     /// Extra handle used only to shut the socket down without taking `tx`.
     ctl: TcpStream,
@@ -227,8 +268,11 @@ impl ConnShared {
     fn next_stat_sn(&self) -> u32 {
         self.stat_sn.fetch_add(1, Ordering::AcqRel)
     }
+    fn cmd_sn_ctr(&self) -> &AtomicU32 {
+        self.sess_cmd_sn.get().map_or(&self.exp_cmd_sn, |a| a.as_ref())
+    }
     fn exp_cmd_sn(&self) -> u32 {
-        self.exp_cmd_sn.load(Ordering::Acquire)
+        self.cmd_sn_ctr().load(Ordering::Acquire)
     }
     /// Writes ExpCmdSN and MaxCmdSN from one snapshot (the receive loop may advance it).
     fn put_cmd_sns(&self, p: &mut Pdu) {
@@ -296,6 +340,11 @@ struct ConnState {
     target_iqn: String,
     listen_addr: String,
     ttt_gen: AtomicU32,
+    sessions: Sessions,
+    tsih: u16,
+    /// Non-leading connection added to an existing session (MC/S).
+    secondary: bool,
+    max_conns: u32,
 }
 
 impl ConnState {
@@ -314,12 +363,25 @@ impl ConnState {
     }
     fn advance_cmd_sn(&mut self, pdu: &Pdu) {
         let cmd_sn = pdu.u32_at(24);
+        // A non-leading login must not move the session-wide counter.
+        if self.secondary && !self.full_feature {
+            return;
+        }
         if !pdu.immediate() || !self.full_feature {
             let next = cmd_sn.wrapping_add(1);
-            let exp = self.exp_cmd_sn();
-            // Advance ExpCmdSN monotonically in serial-number arithmetic.
-            if !self.full_feature || (next.wrapping_sub(exp) as i32) > 0 {
-                self.sh.exp_cmd_sn.store(next, Ordering::Release);
+            let ctr = self.sh.cmd_sn_ctr();
+            if !self.full_feature {
+                ctr.store(next, Ordering::Release);
+                return;
+            }
+            // Advance ExpCmdSN monotonically in serial-number arithmetic; several connections
+            // of one session may race here.
+            let mut exp = ctr.load(Ordering::Acquire);
+            while (next.wrapping_sub(exp) as i32) > 0 {
+                match ctr.compare_exchange_weak(exp, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(cur) => exp = cur,
+                }
             }
         }
     }
@@ -534,6 +596,7 @@ fn serve_connection(
     stop: Arc<AtomicBool>,
     target_iqn: String,
     listen_addr: String,
+    sessions: Sessions,
 ) {
     let (tx, ctl) = match (stream.try_clone(), stream.try_clone()) {
         (Ok(a), Ok(b)) => (a, b),
@@ -543,6 +606,7 @@ fn serve_connection(
     let sh = Arc::new(ConnShared {
         stat_sn: AtomicU32::new(1),
         exp_cmd_sn: AtomicU32::new(1),
+        sess_cmd_sn: OnceLock::new(),
         tx: Mutex::new(tx),
         ctl,
         queue: Mutex::new(ReadQueue::default()),
@@ -561,6 +625,10 @@ fn serve_connection(
         target_iqn: if target_iqn.is_empty() { DEFAULT_TARGET_IQN.into() } else { target_iqn },
         listen_addr,
         ttt_gen: AtomicU32::new(1),
+        sessions,
+        tsih: 0,
+        secondary: false,
+        max_conns: max_conns_setting(),
     };
     let mut pool = ReadPool { sh: sh.clone(), engine: engine.clone(), size: read_workers_setting(), workers: Vec::new() };
     let mut pending: VecDeque<Pdu> = VecDeque::new();
@@ -696,7 +764,10 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
             "DefaultTime2Wait" => out_kv.push(("DefaultTime2Wait", "2".into())),
             "DefaultTime2Retain" => out_kv.push(("DefaultTime2Retain", "0".into())),
             "ErrorRecoveryLevel" => out_kv.push(("ErrorRecoveryLevel", "0".into())),
-            "MaxConnections" => out_kv.push(("MaxConnections", "1".into())),
+            "MaxConnections" => {
+                let offered = v.parse::<u32>().unwrap_or(1).max(1);
+                out_kv.push(("MaxConnections", offered.min(cs.max_conns).to_string()));
+            }
             "MaxOutstandingR2T" => out_kv.push(("MaxOutstandingR2T", "1".into())),
             "FirstBurstLength" => {
                 offered_first_burst = v.parse::<usize>().ok();
@@ -725,11 +796,39 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
         }
     }
 
+    // Session binding: TSIH 0 starts a new session, anything else adds this connection to it.
+    let mut reject = false;
+    if cs.tsih == 0 {
+        let req_tsih = req.u16_at(14);
+        if req_tsih == 0 {
+            let (tsih, ctr) = cs.sessions.lock().create(cs.exp_cmd_sn());
+            cs.tsih = tsih;
+            let _ = cs.sh.sess_cmd_sn.set(ctr);
+        } else if let Some(ctr) = cs.sessions.lock().get(req_tsih) {
+            cs.tsih = req_tsih;
+            cs.secondary = true;
+            let _ = cs.sh.sess_cmd_sn.set(ctr);
+        } else {
+            reject = true;
+        }
+    }
+
     let mut resp = Pdu::new(OP_LOGIN_RESP);
-    resp.set_flags((if transit { 0x80 } else { 0 }) | (csg << 2) | nsg);
     resp.set_isid(&req.isid());
-    resp.set_u16_at(14, 1); // TSIH
     resp.set_itt(req.itt());
+    if reject {
+        // Status class 2 (initiator error), detail 0x0A: session does not exist.
+        resp.set_flags((csg << 2) | nsg);
+        resp.bhs[36] = 0x02;
+        resp.bhs[37] = 0x0A;
+        let sn = cs.next_stat_sn();
+        resp.set_u32_at(24, sn);
+        cs.put_cmd_sns(&mut resp);
+        resp.write_to(stream)?;
+        return Err(io::Error::new(io::ErrorKind::NotFound, "login for unknown TSIH"));
+    }
+    resp.set_flags((if transit { 0x80 } else { 0 }) | (csg << 2) | nsg);
+    resp.set_u16_at(14, cs.tsih);
     let sn = cs.next_stat_sn();
     resp.set_u32_at(24, sn);
     cs.put_cmd_sns(&mut resp);
