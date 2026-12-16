@@ -1949,6 +1949,9 @@ impl CacheEngine {
             let _ = t.join();
         }
         let _cg = self.ckpt_lock.lock();
+        // With the L1 enabled, block writes and UNMAPs until the journal is reset so nothing can be
+        // appended (and acknowledged) between the final drain and `reset_empty`.
+        let _gates = self.ram.as_ref().map(|l1| l1.lock_gates(0, u64::MAX / 2));
         self.flush_all_dirty()?;
         self.read_cache.clear();
         if let Some(l1) = self.ram.as_ref() {
