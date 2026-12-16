@@ -796,43 +796,6 @@ mod mcs {
     }
 
     #[test]
-    fn simple_read_may_overtake_but_expcmdsn_stays_gap_free() {
-        let (srv, engine) = setup(2);
-        let (mut c1, r1) = login(srv.local_addr(), 0, 1, 10);
-        let tsih = r1.u16_at(14);
-        let (mut c2, _) = login(srv.local_addr(), tsih, 2, 10);
-
-        // SIMPLE READ CmdSN 11 runs before CmdSN 10 arrived; ExpCmdSN stays at 10.
-        let mut r = read10(500, 11, 0, 4096);
-        r.set_flags(0xC1); // F + R, ATTR = SIMPLE
-        r.write_to(&mut c2).unwrap();
-        let (itt, _, last) = response(&mut c2);
-        assert_eq!(itt, 500);
-        assert_eq!(last.u32_at(28), 10, "ExpCmdSN must not skip the gap");
-
-        // ORDERED READ CmdSN 13 must wait for CmdSN 12.
-        let mut o = read10(501, 13, 0, 4096);
-        o.set_flags(0xC2); // ATTR = ORDERED
-        o.write_to(&mut c2).unwrap();
-        assert!(silent(&mut c2, 300), "ORDERED READ ran before its turn");
-
-        // CmdSN 10 fills the gap: ExpCmdSN jumps over the already dispatched 11.
-        read10(502, 10, 4096, 4096).write_to(&mut c1).unwrap();
-        let (_, _, last) = response(&mut c1);
-        assert_eq!(last.u32_at(28), 12);
-        // CmdSN 12 releases the ORDERED READ 13.
-        read10(503, 12, 8192, 4096).write_to(&mut c1).unwrap();
-        response(&mut c1);
-        let (itt, _, last) = response(&mut c2);
-        assert_eq!(itt, 501);
-        assert_eq!(last.u32_at(28), 14);
-        logout(&mut c1, 904, 14, 0);
-        drop(c2);
-        srv.shutdown();
-        engine.shutdown().unwrap();
-    }
-
-    #[test]
     fn tmf_on_other_connection_aborts_write_waiting_for_data_out() {
         let (srv, engine) = setup(2);
         let (mut c1, r1) = login(srv.local_addr(), 0, 1, 1);

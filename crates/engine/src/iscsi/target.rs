@@ -22,12 +22,8 @@ const SEQ_POLL: Duration = Duration::from_millis(100);
 /// Sequencer state of one session (all connections).
 #[derive(Default)]
 struct SeqState {
-    /// Lowest CmdSN not yet dispatched (= ExpCmdSN).
+    /// Next CmdSN to dispatch. Non-immediate commands are dispatched strictly in CmdSN order.
     exp: u32,
-    /// Bit `i` set: CmdSN `exp + i` (i >= 1) was already dispatched ahead of its turn.
-    ahead: u128,
-    /// A non-READ has its turn and waits for running READs; no further READ may start.
-    barrier: bool,
     /// False until the first non-immediate command; lets the first CmdSN be either the login
     /// CmdSN (RFC 3720) or one past it (what some initiators, e.g. the built-in test client, send).
     synced: bool,
@@ -44,13 +40,11 @@ struct SeqState {
 /// An iSCSI session with one or more connections (MC/S, ErrorRecoveryLevel 0).
 ///
 /// Ordering rules:
-/// - Non-READ PDUs are dispatched in CmdSN order across all connections (RFC 3720 3.2.2.1):
-///   each waits for its turn, then until every READ of the session was answered, and runs
-///   `exclusive`. This makes non-READs a session-wide barrier, as they are within one connection.
-/// - READs run in parallel. A READ with task attribute SIMPLE or untagged may start before its
-///   turn (SAM allows reordering such tasks), which keeps connections from waiting on each
-///   other when the initiator spreads consecutive CmdSNs over them. It never starts while a
-///   non-READ runs or holds its turn. ExpCmdSN only advances over a gap-free range.
+/// - Non-immediate PDUs are dispatched in CmdSN order across all connections (RFC 3720 3.2.2.1).
+/// - A READ passes its turn on as soon as it is queued, so READs run in parallel.
+/// - Any other PDU first waits until every READ of the session was answered, then runs
+///   `exclusive`: later PDUs may take their turn but are not dispatched until it is done.
+///   This makes non-READs a session-wide barrier, as they are within one connection.
 struct Session {
     /// Mirror of `seq.exp` for lock-free reads when building responses.
     exp_cmd_sn: AtomicU32,
@@ -123,32 +117,16 @@ impl Session {
         self.cv.notify_all();
     }
 
-    /// Records CmdSN `sn` (not before `exp`, less than 128 ahead) as dispatched and advances
-    /// `exp` over every dispatched CmdSN. Returns true if `exp` moved.
-    fn mark(&self, st: &mut SeqState, sn: u32) -> bool {
-        let d = sn.wrapping_sub(st.exp);
-        if d != 0 {
-            st.ahead |= 1u128 << d;
-            return false;
-        }
-        loop {
-            st.exp = st.exp.wrapping_add(1);
-            st.ahead >>= 1;
-            if st.ahead & 1 == 0 {
-                break;
-            }
-        }
+    fn advance(&self, st: &mut SeqState) {
+        st.exp = st.exp.wrapping_add(1);
         self.exp_cmd_sn.store(st.exp, Ordering::Release);
-        true
     }
 
-    /// True if `sn` was dispatched already (before `exp`, or ahead of its turn).
-    fn seen(st: &SeqState, sn: u32) -> bool {
-        let d = sn.wrapping_sub(st.exp) as i32;
-        d < 0 || (d > 0 && d < 128 && st.ahead & (1u128 << d) != 0)
-    }
-
-    fn sync_first(&self, st: &mut SeqState, sn: u32) {
+    /// Waits (with `st` locked) until `cmd_sn` is the next CmdSN. `None` = immediate PDU.
+    fn wait_turn(&self, st: &mut parking_lot::MutexGuard<'_, SeqState>, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<Turn> {
+        let Some(sn) = cmd_sn else {
+            return Ok(Turn::Unordered);
+        };
         if !st.synced {
             st.synced = true;
             // Only while the session has a single connection: with more, CmdSN+1 may simply
@@ -158,70 +136,41 @@ impl Session {
                 self.exp_cmd_sn.store(sn, Ordering::Release);
             }
         }
-    }
-
-    /// Waits (with `st` locked) until `cmd_sn` is the next CmdSN. `None` = immediate PDU.
-    fn wait_turn(&self, st: &mut parking_lot::MutexGuard<'_, SeqState>, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<Turn> {
-        let Some(sn) = cmd_sn else {
-            return Ok(Turn::Unordered);
-        };
-        self.sync_first(st, sn);
         loop {
             if self.is_failed() || stop.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            if Self::seen(st, sn) {
-                return Ok(Turn::Unordered);
-            }
-            let d = sn.wrapping_sub(st.exp);
+            let d = sn.wrapping_sub(st.exp) as i32;
             if d == 0 {
                 return Ok(Turn::Ordered);
             }
-            if d >= 4 * CMD_WINDOW {
+            if d < 0 {
+                return Ok(Turn::Unordered);
+            }
+            if d as u32 > 4 * CMD_WINDOW {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "CmdSN far beyond MaxCmdSN"));
             }
             self.cv.wait_for(st, SEQ_POLL);
         }
     }
 
-    /// Dispatches a READ and counts it. `reorderable` (task attribute SIMPLE or untagged) lets
-    /// it start before its CmdSN turn; otherwise it waits for the turn and passes it on at once.
-    fn begin_read(&self, cmd_sn: Option<u32>, reorderable: bool, stop: &AtomicBool) -> io::Result<()> {
+    /// Dispatches a READ: waits for its turn, counts it and passes the turn on at once.
+    fn begin_read(&self, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<()> {
         let mut st = self.seq.lock();
-        if let Some(sn) = cmd_sn {
-            self.sync_first(&mut st, sn);
-        }
-        loop {
+        let turn = self.wait_turn(&mut st, cmd_sn, stop)?;
+        // An immediate READ must still not overtake a running non-READ.
+        while st.exclusive {
             if self.is_failed() || stop.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            // `None`: immediate or already seen, runs without touching the CmdSN state.
-            let mark = match cmd_sn {
-                Some(sn) if !Self::seen(&st, sn) => {
-                    let d = sn.wrapping_sub(st.exp);
-                    if d >= 4 * CMD_WINDOW {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "CmdSN far beyond MaxCmdSN"));
-                    }
-                    if d != 0 && !reorderable {
-                        self.cv.wait_for(&mut st, SEQ_POLL);
-                        continue;
-                    }
-                    Some(sn)
-                }
-                _ => None,
-            };
-            if st.exclusive || st.barrier {
-                self.cv.wait_for(&mut st, SEQ_POLL);
-                continue;
-            }
-            st.reads += 1;
-            if let Some(sn) = mark {
-                if self.mark(&mut st, sn) {
-                    self.cv.notify_all();
-                }
-            }
-            return Ok(());
+            self.cv.wait_for(&mut st, SEQ_POLL);
         }
+        st.reads += 1;
+        if turn == Turn::Ordered {
+            self.advance(&mut st);
+            self.cv.notify_all();
+        }
+        Ok(())
     }
 
     /// A READ counted by `begin_read` was answered (or dropped).
@@ -238,27 +187,16 @@ impl Session {
     fn begin_exclusive<'a>(&'a self, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<ExclusiveGuard<'a>> {
         let mut st = self.seq.lock();
         let turn = self.wait_turn(&mut st, cmd_sn, stop)?;
-        let ordered = turn == Turn::Ordered;
-        if ordered {
-            // Hold off new READs (also reorderable ones with later CmdSNs) until we ran.
-            st.barrier = true;
-        }
         while st.reads > 0 || st.exclusive {
             if self.is_failed() || stop.load(Ordering::SeqCst) {
-                if ordered {
-                    st.barrier = false;
-                }
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             self.cv.wait_for(&mut st, SEQ_POLL);
         }
         st.exclusive = true;
-        if ordered {
-            st.barrier = false;
+        if turn == Turn::Ordered {
             // Later CmdSNs may take their turn now, but they wait for `exclusive` to clear.
-            if let Some(sn) = cmd_sn {
-                self.mark(&mut st, sn);
-            }
+            self.advance(&mut st);
             self.cv.notify_all();
         }
         Ok(ExclusiveGuard { sess: self })
@@ -975,9 +913,7 @@ fn serve_connection(
         if pdu.opcode() == OP_SCSI_CMD {
             if let Some(job) = fast_read_job(&engine, &cs, &pdu, wait_ns) {
                 if let Some(s) = &sess {
-                    // Task attribute (byte 1, bits 0-2): 0 untagged, 1 SIMPLE may be reordered.
-                    let reorderable = pdu.flags() & 0x07 <= 1;
-                    if s.begin_read(cmd_sn, reorderable, &stop).is_err() {
+                    if s.begin_read(cmd_sn, &stop).is_err() {
                         break;
                     }
                 }
