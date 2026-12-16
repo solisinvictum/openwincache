@@ -25,7 +25,7 @@ struct SeqState {
     /// Next CmdSN to dispatch. Non-immediate commands are dispatched strictly in CmdSN order.
     exp: u32,
     /// False until the first non-immediate command; lets the first CmdSN be either the login
-    /// CmdSN (RFC 3720) or one past it (what some initiators send).
+    /// CmdSN (RFC 3720) or one past it (what some initiators, e.g. the built-in test client, send).
     synced: bool,
     /// READs dispatched on any connection and not yet answered.
     reads: usize,
@@ -118,7 +118,9 @@ impl Session {
         };
         if !st.synced {
             st.synced = true;
-            if sn == st.exp.wrapping_add(1) {
+            // Only while the session has a single connection: with more, CmdSN+1 may simply
+            // have overtaken the first command on another connection.
+            if sn == st.exp.wrapping_add(1) && self.live_conns() <= 1 {
                 st.exp = sn;
                 self.exp_cmd_sn.store(sn, Ordering::Release);
             }
