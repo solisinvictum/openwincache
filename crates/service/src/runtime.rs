@@ -534,9 +534,11 @@ impl ServiceRuntime {
                 bail!("RAM cache may use at most half of the physical memory ({} MiB)", max / (1024 * 1024));
             }
         }
-        if cfg.ram_defer_write {
+        // The ranges are checked even with deferred writes off: the values are always forwarded
+        // and an environment override may switch deferred writes on.
+        {
             use openwincache_protocol::{MAX_RAM_DEFER_LATENCY_SECS, MAX_RAM_WRITE_PCT, MIN_RAM_WRITE_PCT};
-            if cfg.ram_cache_mib == 0 {
+            if cfg.ram_defer_write && cfg.ram_cache_mib == 0 {
                 bail!("deferred writes need the RAM cache (ram_cache_mib > 0)");
             }
             if !(MIN_RAM_WRITE_PCT..=MAX_RAM_WRITE_PCT).contains(&cfg.ram_write_pct) {
@@ -965,6 +967,7 @@ impl ServiceRuntime {
         if cfg.attach_msiscsi {
             msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
         }
+        let mut shutdown_failed = false;
         if let Some(engine) = opened_engine.take() {
             // Stamp the token matching where the HDD is headed: if it stays offline, what this
             // attempt observed still describes it (the next attempt carries the same token and
@@ -976,7 +979,14 @@ impl ServiceRuntime {
             });
             if let Err(e) = engine.shutdown() {
                 tracing::error!(error = %e, "failed to shut down cache engine after a failed start");
+                shutdown_failed = true;
             }
+        }
+        if restore_hdd_on_failure && shutdown_failed {
+            // Deferred or write-back data may not have reached the HDD: never hand it to Windows.
+            tracing::warn!(disk_num, "cache engine shutdown failed; keeping target HDD offline");
+            *self.kept_offline_token.lock() = Some((disk_num, external_state_token));
+            return Err(anyhow::anyhow!("{err}; cache engine shutdown failed, target HDD left offline"));
         }
         if restore_hdd_on_failure {
             if let Err(e) = self.restore_hdd_if_safe(disk_num, cfg) {
