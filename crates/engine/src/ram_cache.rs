@@ -28,11 +28,29 @@
 //! torn sector or the contents of a reused slot.
 //!
 //! Replacement is S3-FIFO per shard (small FIFO, main FIFO with 2-bit frequency, ghost FIFO).
-//! The `dirty` mask is scaffolding for deferred writes: dirty slots are never evicted.
+//!
+//! # Deferred writes
+//!
+//! With a write share configured ([`RamCache::enable_defer`]) whole sectors can be acknowledged
+//! from RAM ([`RamCache::write_deferred`]). Such sectors are *dirty*: valid, newer than every lower
+//! copy, and the only copy of the data.
+//!
+//! 5. **Dirty is valid and pinned.** `dirty ⊆ valid`; dirty slots are never evicted or replaced,
+//!    and every shard keeps at most `dirty_cap` dirty slots, so clean slots are always available.
+//! 6. **Exact generations.** Every change of a dirty sector's content (deferred write, write-through
+//!    merge, UNMAP discard) bumps the slot's `write_gen`. A flush snapshots the dirty sectors with
+//!    their `write_gen` while holding the block's write gate, writes them to the lower tier under
+//!    the same gate and, after the lower tier's durability barrier, clears the dirty bits only if
+//!    slot and `write_gen` are unchanged ([`RamCache::flush_complete`]).
+//! 7. **Only UNMAP drops dirty data,** and only for sectors it covers completely. Failed writes,
+//!    exclusion rules and write-through writes merge into dirty sectors instead of invalidating them.
+//! 8. **Readers patch dirty sectors.** A partial L1 miss snapshots the dirty sectors of its blocks
+//!    *before* reading the lower tiers and applies them on top ([`RamCache::dirty_overlay`]).
 
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Granularity of the validity and dirty masks.
 pub const SECTOR: usize = 4096;
@@ -60,6 +78,10 @@ struct Slot {
     dirty: u16,
     /// Reuse generation, bumped whenever the slot is evicted or reassigned.
     gen: u32,
+    /// Bumped on every change of dirty sector content (see invariant 6).
+    write_gen: u64,
+    /// When the slot became dirty (milliseconds since the cache was created).
+    dirty_since: u64,
     queue: Queue,
     freq: AtomicU8,
 }
@@ -174,12 +196,25 @@ struct Shard {
     small_target: usize,
     ghost_cap: usize,
     block_size: usize,
+    /// Slots with a non-empty dirty mask.
+    dirty_slots: HashSet<u32>,
+    /// Maximum number of dirty slots (0 = deferred writes disabled).
+    dirty_cap: usize,
 }
 
 impl Shard {
     fn new(nslots: usize, block_size: usize, data: Region) -> Shard {
         let slots = (0..nslots)
-            .map(|_| Slot { block: 0, valid: 0, dirty: 0, gen: 0, queue: Queue::Free, freq: AtomicU8::new(0) })
+            .map(|_| Slot {
+                block: 0,
+                valid: 0,
+                dirty: 0,
+                gen: 0,
+                write_gen: 0,
+                dirty_since: 0,
+                queue: Queue::Free,
+                freq: AtomicU8::new(0),
+            })
             .collect();
         Shard {
             map: HashMap::with_capacity(nslots),
@@ -193,7 +228,37 @@ impl Shard {
             small_target: (nslots * SMALL_QUEUE_PCT / 100).max(1),
             ghost_cap: nslots,
             block_size,
+            dirty_slots: HashSet::new(),
+            dirty_cap: 0,
         }
+    }
+
+    /// Marks `mask` dirty (and valid) in slot `s`; returns true if the slot was clean before.
+    fn mark_dirty(&mut self, s: u32, mask: u16, now: u64) -> bool {
+        let sl = &mut self.slots[s as usize];
+        let was_clean = sl.dirty == 0;
+        sl.valid |= mask;
+        sl.dirty |= mask;
+        sl.write_gen = sl.write_gen.wrapping_add(1);
+        if was_clean {
+            sl.dirty_since = now;
+            self.dirty_slots.insert(s);
+        }
+        was_clean
+    }
+
+    /// Clears `mask` from the dirty bits of slot `s`; returns true if the slot became clean.
+    fn clear_dirty(&mut self, s: u32, mask: u16) -> bool {
+        let sl = &mut self.slots[s as usize];
+        if sl.dirty == 0 {
+            return false;
+        }
+        sl.dirty &= !mask;
+        if sl.dirty == 0 {
+            self.dirty_slots.remove(&s);
+            return true;
+        }
+        false
     }
 
     fn slot_bytes(&self, s: u32) -> &[u8] {
@@ -213,6 +278,7 @@ impl Shard {
             self.map.remove(&block);
         }
         let sl = &mut self.slots[s as usize];
+        debug_assert_eq!(sl.dirty, 0, "evicting a dirty slot");
         sl.gen = sl.gen.wrapping_add(1);
         sl.valid = 0;
         sl.queue = Queue::Free;
@@ -290,11 +356,15 @@ impl Shard {
     fn clear(&mut self) {
         let n = self.slots.len();
         let bs = self.block_size;
+        let cap = self.dirty_cap;
         let data = std::mem::replace(&mut self.data, Region::heap(0));
-        let gens: Vec<u32> = self.slots.iter().map(|s| s.gen.wrapping_add(1)).collect();
+        let gens: Vec<(u32, u64)> =
+            self.slots.iter().map(|s| (s.gen.wrapping_add(1), s.write_gen.wrapping_add(1))).collect();
         *self = Shard::new(n, bs, data);
-        for (sl, g) in self.slots.iter_mut().zip(gens) {
+        self.dirty_cap = cap;
+        for (sl, (g, wg)) in self.slots.iter_mut().zip(gens) {
             sl.gen = g;
+            sl.write_gen = wg;
         }
     }
 
@@ -326,6 +396,32 @@ pub struct RamCacheStats {
     pub fill_rejects: AtomicU64,
     pub write_updates: AtomicU64,
     pub evictions: AtomicU64,
+    /// Block-level writes acknowledged from RAM.
+    pub deferred_writes: AtomicU64,
+    pub deferred_bytes: AtomicU64,
+    /// Deferred-eligible block writes that went to the lower tier because the write share was full.
+    pub sync_fallbacks: AtomicU64,
+    /// Writes that had to wait for the flusher to free write space.
+    pub backpressure_waits: AtomicU64,
+    /// Dirty sectors written to the lower tier and made durable.
+    pub flushed_bytes: AtomicU64,
+    /// Completed flush batches (one durability barrier each).
+    pub flushes: AtomicU64,
+    pub flush_errors: AtomicU64,
+    /// Dirty bytes dropped by UNMAP.
+    pub discarded_bytes: AtomicU64,
+}
+
+/// Dirty sectors of one block captured for a flush ([`RamCache::flush_snapshot`]).
+pub struct FlushSnap {
+    pub block: u64,
+    slot: u32,
+    gen: u32,
+    write_gen: u64,
+    /// Dirty sectors captured in `data`.
+    pub mask: u16,
+    /// Whole block image; only the sectors in `mask` are meaningful.
+    pub data: Vec<u8>,
 }
 
 pub struct RamCache {
@@ -340,6 +436,13 @@ pub struct RamCache {
     capacity_bytes: u64,
     locked: AtomicBool,
     pub stats: RamCacheStats,
+    /// Dirty slots over all shards.
+    dirty_total: AtomicUsize,
+    /// Sum of the per-shard dirty caps (0 = deferred writes disabled).
+    dirty_cap_total: AtomicUsize,
+    /// Signalled whenever a dirty slot becomes clean.
+    space: (Mutex<()>, Condvar),
+    created: Instant,
 }
 
 /// `(touched, full)` sector masks for the block-relative byte range `off..off+len`.
@@ -414,6 +517,10 @@ impl RamCache {
             capacity_bytes: (per * nshards * block_size) as u64,
             locked: AtomicBool::new(locked),
             stats: RamCacheStats::default(),
+            dirty_total: AtomicUsize::new(0),
+            dirty_cap_total: AtomicUsize::new(0),
+            space: (Mutex::new(()), Condvar::new()),
+            created: Instant::now(),
         })
     }
 
@@ -565,8 +672,12 @@ impl RamCache {
         let valid = sh.slots[s as usize].valid;
         // Whole sectors become valid; partial sectors that were valid now hold base + new bytes and
         // stay valid; partial sectors without a valid base stay invalid (their bytes are ignored).
+        // Dirty sectors stay dirty: they now hold the merged newest content.
         sh.slot_bytes_mut(s)[off..off + data.len()].copy_from_slice(data);
         let sl = &mut sh.slots[s as usize];
+        if sl.dirty & touched != 0 {
+            sl.write_gen = sl.write_gen.wrapping_add(1);
+        }
         sl.valid |= full;
         self.stats.write_updates.fetch_add(1, Ordering::Relaxed);
         WriteToken { slot: Some((s, sl.gen)), epoch, unknown: touched & !full & !valid }
@@ -583,22 +694,53 @@ impl RamCache {
             let gen = sh.slots[s as usize].gen;
             let same = tok.slot == Some((s, gen)) && tok.epoch == epoch;
             let inv = if same { tok.unknown } else { touched };
-            sh.slots[s as usize].valid &= !inv;
+            // Dirty sectors were valid for the whole write, so no fill can have replaced them.
+            let sl = &mut sh.slots[s as usize];
+            sl.valid &= !(inv & !sl.dirty);
         }
     }
 
-    /// Invalidates every sector touched by block-relative `off..off+len` (failed writes, UNMAP).
+    /// Invalidates the clean sectors touched by block-relative `off..off+len` (failed or excluded
+    /// writes). Dirty sectors are kept (invariant 7).
     pub fn invalidate(&self, block: u64, off: usize, len: usize, bump: impl FnOnce()) {
         let (touched, _) = sector_masks(off, len);
         let mut sh = self.shard(block).write();
         bump();
         if let Some(&s) = sh.map.get(&block) {
-            debug_assert_eq!(sh.slots[s as usize].dirty & touched, 0);
-            sh.slots[s as usize].valid &= !touched;
+            let sl = &mut sh.slots[s as usize];
+            sl.valid &= !(touched & !sl.dirty);
         }
     }
 
-    /// Invalidates every sector touched by the byte range `start..end`. Large ranges bump the
+    /// UNMAP of block-relative `off..off+len`: invalidates touched clean sectors and drops dirty
+    /// sectors that are covered completely. Partially covered dirty sectors keep their data (the
+    /// unmapped bytes are indeterminate, the rest is acknowledged data).
+    pub fn discard(&self, block: u64, off: usize, len: usize, bump: impl FnOnce()) {
+        let (touched, full) = sector_masks(off, len);
+        let mut sh = self.shard(block).write();
+        bump();
+        if let Some(&s) = sh.map.get(&block) {
+            self.discard_locked(&mut sh, s, touched, full);
+        }
+    }
+
+    fn discard_locked(&self, sh: &mut Shard, s: u32, touched: u16, full: u16) {
+        let dirty = sh.slots[s as usize].dirty;
+        let drop_dirty = dirty & full;
+        if drop_dirty != 0 {
+            sh.slots[s as usize].write_gen = sh.slots[s as usize].write_gen.wrapping_add(1);
+            self.stats
+                .discarded_bytes
+                .fetch_add(drop_dirty.count_ones() as u64 * SECTOR as u64, Ordering::Relaxed);
+            if sh.clear_dirty(s, drop_dirty) {
+                self.note_clean();
+            }
+        }
+        let sl = &mut sh.slots[s as usize];
+        sl.valid &= !(touched & !sl.dirty);
+    }
+
+    /// UNMAP of the byte range `start..end` (see [`RamCache::discard`]). Large ranges bump the
     /// epoch (fencing every in-flight fill) and scan the resident entries instead of iterating
     /// all blocks. `bump(block)` is called for every block that is invalidated individually.
     pub fn invalidate_bytes(&self, start: u64, end: u64, bump: impl Fn(u64)) {
@@ -613,7 +755,7 @@ impl RamCache {
             for b in b0..=b1 {
                 let s = start.max(b * bs);
                 let e = end.min((b + 1) * bs);
-                self.invalidate(b, (s - b * bs) as usize, (e - s) as usize, || bump(b));
+                self.discard(b, (s - b * bs) as usize, (e - s) as usize, || bump(b));
             }
             return;
         }
@@ -626,12 +768,161 @@ impl RamCache {
             for (b, s) in hits {
                 let s0 = start.max(b * bs);
                 let e0 = end.min((b + 1) * bs);
-                let (touched, _) = sector_masks((s0 - b * bs) as usize, (e0 - s0) as usize);
+                let (touched, full) = sector_masks((s0 - b * bs) as usize, (e0 - s0) as usize);
                 bump(b);
-                sh.slots[s as usize].valid &= !touched;
+                self.discard_locked(&mut sh, s, touched, full);
             }
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    // ---- deferred writes -------------------------------------------------------------------
+
+    /// Enables deferred writes with `write_pct` percent of every shard as write space.
+    pub fn enable_defer(&self, write_pct: u8) {
+        let pct = write_pct.clamp(MIN_WRITE_PCT, MAX_WRITE_PCT) as usize;
+        let mut total = 0;
+        for shard in self.shards.iter() {
+            let mut sh = shard.write();
+            sh.dirty_cap = (sh.slots.len() * pct / 100).max(1);
+            total += sh.dirty_cap;
+        }
+        self.dirty_cap_total.store(total, Ordering::SeqCst);
+    }
+
+    /// True if deferred writes are enabled.
+    pub fn defer_enabled(&self) -> bool {
+        self.dirty_cap_total.load(Ordering::Relaxed) > 0
+    }
+    /// Number of dirty slots.
+    pub fn dirty_total(&self) -> usize {
+        self.dirty_total.load(Ordering::SeqCst)
+    }
+    /// Maximum number of dirty slots (the write space, in blocks).
+    pub fn dirty_cap_total(&self) -> usize {
+        self.dirty_cap_total.load(Ordering::Relaxed)
+    }
+    /// Milliseconds since the cache was created (the clock of `dirty_since`).
+    pub fn now_ms(&self) -> u64 {
+        self.created.elapsed().as_millis() as u64
+    }
+
+    fn note_clean(&self) {
+        self.dirty_total.fetch_sub(1, Ordering::SeqCst);
+        let _g = self.space.0.lock();
+        self.space.1.notify_all();
+    }
+
+    /// Waits up to `timeout` for a dirty slot to become clean.
+    pub fn wait_space(&self, timeout: Duration) {
+        let mut g = self.space.0.lock();
+        self.space.1.wait_for(&mut g, timeout);
+    }
+
+    /// True if `block` has dirty sectors.
+    pub fn has_dirty(&self, block: u64) -> bool {
+        if self.dirty_total.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let sh = self.shard(block).read();
+        sh.map.get(&block).is_some_and(|&s| sh.slots[s as usize].dirty != 0)
+    }
+
+    /// Deferred write of whole sectors (caller holds the block's write gate; `off` and
+    /// `data.len()` are multiples of [`SECTOR`]). The sectors become valid and dirty. Returns false
+    /// without changing anything if the block would need a new dirty slot and the shard's write
+    /// space is full (the caller then writes to the lower tier).
+    pub fn write_deferred(&self, block: u64, off: usize, data: &[u8], bump: impl FnOnce()) -> bool {
+        debug_assert!(off % SECTOR == 0 && data.len() % SECTOR == 0 && !data.is_empty());
+        debug_assert!(off + data.len() <= self.block_size);
+        let (_, full) = sector_masks(off, data.len());
+        let mut sh = self.shard(block).write();
+        let s = match sh.map.get(&block).copied() {
+            Some(s) if sh.slots[s as usize].dirty != 0 => s,
+            _ if sh.dirty_slots.len() >= sh.dirty_cap => return false,
+            Some(s) => s,
+            None => match sh.insert(block) {
+                Some((s, evicted)) => {
+                    if evicted {
+                        self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    s
+                }
+                None => return false,
+            },
+        };
+        bump();
+        sh.slot_bytes_mut(s)[off..off + data.len()].copy_from_slice(data);
+        if sh.mark_dirty(s, full, self.now_ms()) {
+            self.dirty_total.fetch_add(1, Ordering::SeqCst);
+        }
+        self.stats.deferred_writes.fetch_add(1, Ordering::Relaxed);
+        self.stats.deferred_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        true
+    }
+
+    /// Copy of the dirty sectors of `block` (`mask`, whole-block image) for readers that go to the
+    /// lower tiers (invariant 8).
+    pub fn dirty_overlay(&self, block: u64) -> Option<(u16, Vec<u8>)> {
+        if self.dirty_total.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let sh = self.shard(block).read();
+        let s = *sh.map.get(&block)?;
+        let mask = sh.slots[s as usize].dirty;
+        if mask == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; self.block_size];
+        copy_sectors(&mut data, sh.slot_bytes(s), mask);
+        Some((mask, data))
+    }
+
+    /// `(block, dirty_since)` of every dirty slot.
+    pub fn dirty_blocks(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::with_capacity(self.dirty_total());
+        for shard in self.shards.iter() {
+            let sh = shard.read();
+            for &s in &sh.dirty_slots {
+                let sl = &sh.slots[s as usize];
+                out.push((sl.block, sl.dirty_since));
+            }
+        }
+        out
+    }
+
+    /// Captures the dirty sectors of `block` for a flush (caller holds the block's write gate
+    /// until the captured data has been written to the lower tier).
+    pub fn flush_snapshot(&self, block: u64) -> Option<FlushSnap> {
+        let sh = self.shard(block).read();
+        let s = *sh.map.get(&block)?;
+        let sl = &sh.slots[s as usize];
+        if sl.dirty == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; self.block_size];
+        copy_sectors(&mut data, sh.slot_bytes(s), sl.dirty);
+        Some(FlushSnap { block, slot: s, gen: sl.gen, write_gen: sl.write_gen, mask: sl.dirty, data })
+    }
+
+    /// Clears the flushed sectors after the lower tier's durability barrier succeeded, if the
+    /// slot and its `write_gen` are unchanged since [`RamCache::flush_snapshot`]. Returns whether
+    /// the sectors were cleaned.
+    pub fn flush_complete(&self, snap: &FlushSnap) -> bool {
+        let mut sh = self.shard(snap.block).write();
+        if sh.map.get(&snap.block) != Some(&snap.slot) {
+            return false;
+        }
+        let sl = &sh.slots[snap.slot as usize];
+        if sl.gen != snap.gen || sl.write_gen != snap.write_gen {
+            return false;
+        }
+        if sh.clear_dirty(snap.slot, snap.mask) {
+            self.note_clean();
+        } else {
+            sh.slots[snap.slot as usize].dirty_since = self.now_ms();
+        }
+        true
     }
 
     /// Drops every clean entry and fences in-flight fills.
@@ -640,10 +931,34 @@ impl RamCache {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         for shard in self.shards.iter() {
             let mut sh = shard.write();
-            debug_assert!(sh.slots.iter().all(|s| s.dirty == 0));
+            debug_assert!(sh.dirty_slots.is_empty(), "clear() with dirty data");
+            let dropped = sh.dirty_slots.len();
+            if dropped > 0 {
+                self.dirty_total.fetch_sub(dropped, Ordering::SeqCst);
+            }
             sh.clear();
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Bounds of the write share of the L1 in percent.
+pub const MIN_WRITE_PCT: u8 = 5;
+pub const MAX_WRITE_PCT: u8 = 95;
+
+/// Copies the sectors in `mask` from `src` to `dst` (both whole-block images).
+fn copy_sectors(dst: &mut [u8], src: &[u8], mask: u16) {
+    let mut m = mask;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        // Copy runs of adjacent sectors at once.
+        let mut j = i + 1;
+        while j < 16 && m & (1 << j) != 0 {
+            m &= !(1 << j);
+            j += 1;
+        }
+        dst[i * SECTOR..j * SECTOR].copy_from_slice(&src[i * SECTOR..j * SECTOR]);
     }
 }
 
@@ -986,5 +1301,160 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
+    }
+
+    // ---- deferred writes ----
+
+    fn defer_cache(slots: usize, pct: u8) -> RamCache {
+        let c = small_cache(slots);
+        c.enable_defer(pct);
+        c
+    }
+
+    #[test]
+    fn deferred_write_is_readable_and_dirty() {
+        let c = defer_cache(8, 50);
+        assert!(c.defer_enabled());
+        assert_eq!(c.dirty_cap_total(), 4);
+        let d = pat(1, 3);
+        assert!(c.write_deferred(1, 4096, &d[4096..12288], || {}));
+        assert!(c.has_dirty(1));
+        assert_eq!(c.dirty_total(), 1);
+        let mut b = vec![0u8; 8192];
+        assert!(c.try_read(1, 4096, &mut b));
+        assert_eq!(&b[..], &d[4096..12288]);
+        let (mask, img) = c.dirty_overlay(1).unwrap();
+        assert_eq!(mask, 0b0110);
+        assert_eq!(&img[4096..12288], &d[4096..12288]);
+        assert_eq!(c.dirty_blocks().iter().map(|x| x.0).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn write_space_cap_per_shard() {
+        let c = defer_cache(8, 25); // cap 2 dirty slots
+        let d = pat(0, 1);
+        assert!(c.write_deferred(10, 0, &d[..4096], || {}));
+        assert!(c.write_deferred(11, 0, &d[..4096], || {}));
+        assert!(!c.write_deferred(12, 0, &d[..4096], || {}), "write space full");
+        assert!(!c.has_dirty(12));
+        // An already dirty block can always absorb more writes.
+        assert!(c.write_deferred(10, 8192, &d[..4096], || {}));
+        assert_eq!(c.dirty_total(), 2);
+        // Flushing one frees space.
+        let snap = c.flush_snapshot(11).unwrap();
+        assert!(c.flush_complete(&snap));
+        assert_eq!(c.dirty_total(), 1);
+        assert!(c.write_deferred(12, 0, &d[..4096], || {}));
+    }
+
+    #[test]
+    fn dirty_slots_are_never_evicted() {
+        let c = defer_cache(4, 95); // cap 3
+        let d = pat(0, 7);
+        for b in 0..3u64 {
+            assert!(c.write_deferred(b, 0, &d, || {}));
+        }
+        // Churn the remaining clean slot with fills.
+        for b in 100..200u64 {
+            c.fill(b, 0, &d, c.epoch(), || true);
+        }
+        let mut buf = vec![0u8; BS];
+        for b in 0..3u64 {
+            assert!(c.has_dirty(b));
+            assert!(c.try_read(b, 0, &mut buf));
+            assert_eq!(buf, d);
+        }
+        assert_eq!(c.dirty_total(), 3);
+    }
+
+    #[test]
+    fn flush_complete_rejects_changed_generation() {
+        let c = defer_cache(8, 50);
+        let d1 = pat(2, 1);
+        let d2 = pat(2, 2);
+        assert!(c.write_deferred(2, 0, &d1[..8192], || {}));
+        let snap = c.flush_snapshot(2).unwrap();
+        assert_eq!(snap.mask, 0b11);
+        assert_eq!(&snap.data[..8192], &d1[..8192]);
+        // Rewrite after the snapshot: the flushed data is stale, the block must stay dirty.
+        assert!(c.write_deferred(2, 0, &d2[..4096], || {}));
+        assert!(!c.flush_complete(&snap));
+        assert!(c.has_dirty(2));
+        let snap2 = c.flush_snapshot(2).unwrap();
+        assert_eq!(&snap2.data[..4096], &d2[..4096]);
+        assert_eq!(&snap2.data[4096..8192], &d1[4096..8192]);
+        assert!(c.flush_complete(&snap2));
+        assert!(!c.has_dirty(2));
+        assert_eq!(c.dirty_total(), 0);
+        // Clean data stays cached.
+        let mut b = vec![0u8; 4096];
+        assert!(c.try_read(2, 0, &mut b));
+        assert_eq!(&b[..], &d2[..4096]);
+    }
+
+    #[test]
+    fn sync_write_over_dirty_bumps_write_gen() {
+        let c = defer_cache(8, 50);
+        let d = pat(3, 1);
+        assert!(c.write_deferred(3, 0, &d[..4096], || {}));
+        let snap = c.flush_snapshot(3).unwrap();
+        // A write-through style update of a dirty sector after the snapshot.
+        let tok = c.write_begin(3, 0, &[9u8; 512], || {});
+        c.write_finish(3, 0, 512, tok, || {});
+        assert!(!c.flush_complete(&snap), "stale snapshot must not clean");
+        let mut b = vec![0u8; 4096];
+        assert!(c.try_read(3, 0, &mut b), "dirty sector stays valid");
+        assert_eq!(&b[..512], &[9u8; 512][..]);
+        assert_eq!(&b[512..], &d[512..4096]);
+    }
+
+    #[test]
+    fn invalidate_keeps_dirty_sectors() {
+        let c = defer_cache(8, 50);
+        let d = pat(4, 1);
+        assert!(c.fill(4, 0, &d, c.epoch(), || true));
+        assert!(c.write_deferred(4, 0, &d[..4096], || {}));
+        c.invalidate(4, 0, BS, || {});
+        let mut b = vec![0u8; 4096];
+        assert!(c.try_read(4, 0, &mut b), "dirty sector survives invalidate");
+        assert!(!c.try_read(4, 4096, &mut b), "clean sector is invalidated");
+    }
+
+    #[test]
+    fn discard_drops_only_fully_covered_dirty_sectors() {
+        let c = defer_cache(8, 50);
+        let d = pat(5, 1);
+        assert!(c.write_deferred(5, 0, &d[..12288], || {}));
+        let snap = c.flush_snapshot(5).unwrap();
+        // Covers sector 0 fully and sector 1 partially.
+        c.discard(5, 0, 4096 + 1024, || {});
+        assert_eq!(c.dirty_overlay(5).unwrap().0, 0b110);
+        assert!(!c.flush_complete(&snap), "UNMAP changes write_gen");
+        // Large-range UNMAP over the rest.
+        c.invalidate_bytes(5 * BS as u64, 5 * BS as u64 + 12288, |_| {});
+        assert!(!c.has_dirty(5));
+        assert_eq!(c.dirty_total(), 0);
+        assert_eq!(c.stats.discarded_bytes.load(Ordering::Relaxed), 12288);
+    }
+
+    #[test]
+    fn wait_space_wakes_on_clean() {
+        let c = std::sync::Arc::new(defer_cache(4, 25)); // cap 1
+        let d = pat(6, 1);
+        assert!(c.write_deferred(6, 0, &d[..4096], || {}));
+        assert!(!c.write_deferred(7, 0, &d[..4096], || {}));
+        let c2 = c.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let s = c2.flush_snapshot(6).unwrap();
+            assert!(c2.flush_complete(&s));
+        });
+        let t0 = Instant::now();
+        while c.dirty_total() > 0 {
+            c.wait_space(Duration::from_secs(5));
+            assert!(t0.elapsed() < Duration::from_secs(5));
+        }
+        t.join().unwrap();
+        assert!(c.write_deferred(7, 0, &d[..4096], || {}));
     }
 }

@@ -211,6 +211,21 @@ pub const MIN_RAM_CACHE_MIB: u32 = 64;
 fn default_ram_cache_mib() -> u32 {
     DEFAULT_RAM_CACHE_MIB
 }
+/// Default share of the RAM cache usable for deferred writes, in percent.
+pub const DEFAULT_RAM_WRITE_PCT: u8 = 25;
+/// Allowed range of the deferred-write share.
+pub const MIN_RAM_WRITE_PCT: u8 = 5;
+pub const MAX_RAM_WRITE_PCT: u8 = 95;
+/// Default flush latency of deferred writes in seconds.
+pub const DEFAULT_RAM_DEFER_LATENCY_SECS: u32 = 10;
+/// Largest allowed flush latency of deferred writes in seconds.
+pub const MAX_RAM_DEFER_LATENCY_SECS: u32 = 3600;
+fn default_ram_write_pct() -> u8 {
+    DEFAULT_RAM_WRITE_PCT
+}
+fn default_ram_defer_latency_secs() -> u32 {
+    DEFAULT_RAM_DEFER_LATENCY_SECS
+}
 fn default_attach_msiscsi() -> bool {
     true
 }
@@ -248,6 +263,16 @@ pub struct SetupConfig {
     /// RAM level-1 cache size in MiB (0 = off). Capped at half the physical memory.
     #[serde(default = "default_ram_cache_mib")]
     pub ram_cache_mib: u32,
+    /// Acknowledge writes from the RAM cache and flush them later (needs `ram_cache_mib > 0`).
+    /// Unflushed writes are lost on a crash or power loss; flush requests (FUA/SYNC) are ignored.
+    #[serde(default)]
+    pub ram_defer_write: bool,
+    /// Share of the RAM cache usable for deferred writes, in percent.
+    #[serde(default = "default_ram_write_pct")]
+    pub ram_write_pct: u8,
+    /// Target age of deferred writes before they are flushed, in seconds.
+    #[serde(default = "default_ram_defer_latency_secs")]
+    pub ram_defer_latency_secs: u32,
 }
 
 impl Default for SetupConfig {
@@ -269,6 +294,9 @@ impl Default for SetupConfig {
             attach_msiscsi: default_attach_msiscsi(),
             iscsi_port: default_iscsi_port(),
             ram_cache_mib: default_ram_cache_mib(),
+            ram_defer_write: false,
+            ram_write_pct: default_ram_write_pct(),
+            ram_defer_latency_secs: default_ram_defer_latency_secs(),
         }
     }
 }
@@ -388,6 +416,36 @@ pub struct RamCacheStatus {
     /// Fills from the lower tiers that installed data.
     pub fills: u64,
     pub evictions: u64,
+    /// Deferred writes enabled (writes acknowledged from RAM).
+    #[serde(default)]
+    pub defer_write: bool,
+    #[serde(default)]
+    pub defer_latency_secs: u64,
+    /// Part of the L1 usable for deferred data.
+    #[serde(default)]
+    pub write_space_bytes: u64,
+    /// Deferred data not yet flushed (dirty blocks times block size).
+    #[serde(default)]
+    pub dirty_bytes: u64,
+    #[serde(default)]
+    pub deferred_writes: u64,
+    #[serde(default)]
+    pub deferred_bytes: u64,
+    /// Flush batches (one durability barrier each).
+    #[serde(default)]
+    pub flushes: u64,
+    #[serde(default)]
+    pub flushed_bytes: u64,
+    #[serde(default)]
+    pub flush_errors: u64,
+    /// Writes that went to the lower tier because the write space was full.
+    #[serde(default)]
+    pub sync_fallbacks: u64,
+    #[serde(default)]
+    pub backpressure_waits: u64,
+    /// Deferred bytes dropped by UNMAP.
+    #[serde(default)]
+    pub discarded_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -569,6 +627,9 @@ mod tests {
             attach_msiscsi: true,
             iscsi_port: 3260,
             ram_cache_mib: 2048,
+            ram_defer_write: true,
+            ram_write_pct: 40,
+            ram_defer_latency_secs: 30,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: SetupConfig = serde_json::from_str(&json).unwrap();

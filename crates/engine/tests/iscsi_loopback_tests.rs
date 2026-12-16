@@ -8,6 +8,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// True if the environment forces deferred writes on (`OWC_RAM_DEFER_SECS=N`). Tests that check
+/// the synchronous write path (journal contents, sync hooks, durability of acknowledged writes
+/// across a crash) do not apply then; `ram_defer_tests` covers that mode.
+fn defer_forced() -> bool {
+    std::env::var("OWC_RAM_DEFER_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|n| n > 0)
+}
+
 #[test]
 fn loopback_iscsi_full_protocol_and_cache_speedup() {
     // 16 MiB virtual HDD with 5 ms seek latency, 4 MiB fast virtual SSD
@@ -247,6 +254,10 @@ fn iscsi_target_handles_tmf_pipelined_cmds_during_r2t_and_underflow() {
 
 #[test]
 fn loopback_iscsi_unmap_cancels_pending_writeback_without_hdd_writes() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     use openwincache_engine::BlockDevice;
 
     let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
@@ -870,7 +881,7 @@ mod mcs {
     #[test]
     fn lost_connection_fails_whole_session() {
         let (srv, engine) = setup(2);
-        let (mut c1, r1) = login(srv.local_addr(), 0, 1, 1);
+        let (c1, r1) = login(srv.local_addr(), 0, 1, 1);
         let tsih = r1.u16_at(14);
         let (c2, _) = login(srv.local_addr(), tsih, 2, 1);
         drop(c2); // no Logout: ErrorRecoveryLevel 0 ends the session

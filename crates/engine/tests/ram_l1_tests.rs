@@ -10,6 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// True if the environment forces deferred writes on (`OWC_RAM_DEFER_SECS=N`). Tests that check
+/// the synchronous write path (journal contents, sync hooks, durability of acknowledged writes
+/// across a crash) do not apply then; `ram_defer_tests` covers that mode.
+fn defer_forced() -> bool {
+    std::env::var("OWC_RAM_DEFER_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|n| n > 0)
+}
+
 const MIB: u64 = 1024 * 1024;
 const SECTOR: usize = 4096;
 
@@ -125,6 +132,10 @@ fn unmap_keeps_l1_coherent_with_lower_tiers() {
 
 #[test]
 fn failed_write_does_not_leave_data_in_l1() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
     let (hdd, _ssd, eng) = mk(256, 64, 64, CacheMode::WriteThrough);
     let mut old = vec![0u8; 65536];
     fill_pattern(&mut old, 5);

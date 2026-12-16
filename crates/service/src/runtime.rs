@@ -534,6 +534,18 @@ impl ServiceRuntime {
                 bail!("RAM cache may use at most half of the physical memory ({} MiB)", max / (1024 * 1024));
             }
         }
+        if cfg.ram_defer_write {
+            use openwincache_protocol::{MAX_RAM_DEFER_LATENCY_SECS, MAX_RAM_WRITE_PCT, MIN_RAM_WRITE_PCT};
+            if cfg.ram_cache_mib == 0 {
+                bail!("deferred writes need the RAM cache (ram_cache_mib > 0)");
+            }
+            if !(MIN_RAM_WRITE_PCT..=MAX_RAM_WRITE_PCT).contains(&cfg.ram_write_pct) {
+                bail!("RAM write share must be {MIN_RAM_WRITE_PCT}..={MAX_RAM_WRITE_PCT} %");
+            }
+            if !(1..=MAX_RAM_DEFER_LATENCY_SECS).contains(&cfg.ram_defer_latency_secs) {
+                bail!("deferred-write latency must be 1..={MAX_RAM_DEFER_LATENCY_SECS} s");
+            }
+        }
         match &cfg.cache_backend {
             CacheBackendKind::CacheFile { path } => {
                 if path.trim().is_empty() {
@@ -623,6 +635,9 @@ impl ServiceRuntime {
                 iscsi_endpoint: format!("127.0.0.1:{port}"),
                 fg_idle_gap: Duration::from_millis(15),
                 ram_cache_bytes: cfg.ram_cache_mib as u64 * 1024 * 1024,
+                ram_defer_write: cfg.ram_defer_write,
+                ram_write_pct: cfg.ram_write_pct,
+                ram_defer_latency: Duration::from_secs(cfg.ram_defer_latency_secs as u64),
                 ..Default::default()
             },
         )?;
@@ -801,6 +816,9 @@ impl ServiceRuntime {
                     checkpoint_interval: Duration::from_secs(1800),
                     ram_cache_bytes: cfg.ram_cache_mib as u64 * 1024 * 1024,
                     ram_cache_lock: true,
+                    ram_defer_write: cfg.ram_defer_write,
+                    ram_write_pct: cfg.ram_write_pct,
+                    ram_defer_latency: Duration::from_secs(cfg.ram_defer_latency_secs as u64),
                 },
             )?;
             opened_engine = Some(engine.clone());
@@ -816,6 +834,8 @@ impl ServiceRuntime {
                 ram_requested_mib = cfg.ram_cache_mib,
                 ram_mib = tel.ram.capacity_bytes / (1024 * 1024),
                 ram_locked = tel.ram.locked,
+                ram_defer_write = tel.ram.defer_write,
+                ram_write_space_mib = tel.ram.write_space_bytes / (1024 * 1024),
                 "OpenWinCache production engine initialized"
             );
             if !pre_mounts.is_empty() {
