@@ -132,6 +132,7 @@ fn run_sandbox(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
             rules: Vec::new(),
             attach_msiscsi: false,
             iscsi_port: port,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         runtime.apply_setup(default_cfg)?;
@@ -189,6 +190,7 @@ fn build_cli_prod_config(args: &Args, disk_num: u32) -> Result<SetupConfig> {
         rules: Vec::new(),
         attach_msiscsi: args.attach_msiscsi,
         iscsi_port: args.port.unwrap_or(DEFAULT_ISCSI_PORT),
+        ram_cache_mib: openwincache_protocol::DEFAULT_RAM_CACHE_MIB,
         ..Default::default()
     })
 }

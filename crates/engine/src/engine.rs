@@ -4,6 +4,7 @@ use crate::aligned::{with_tls_aligned_buf, AlignedBuffer, AlignedBufferPool, Poo
 use crate::eviction::{CacheHit, PrewarmEvictCursor, S3FifoCache};
 use crate::flusher::{coalesce_batch, FlusherContext, TrickleFlusher};
 use crate::journal::WriteBackJournal;
+use crate::ram_cache::{max_ram_cache_bytes, RamCache, WriteToken, MIN_RAM_CACHE_BYTES};
 use crate::regions::RegionTracker;
 use crate::rules::{
     query_file_extents, scan_prewarm_candidates, PrewarmSource, RuleAction, RuleEngine,
@@ -17,7 +18,7 @@ use crate::superblock::{
 };
 use crate::traits::{BlockDevice, CacheStore};
 use openwincache_protocol::{
-    CacheMode, CacheRule, CacheRuleKind, EnginePolicy, PrewarmPhase, PrewarmStatus, ServiceMode,
+    CacheMode, CacheRule, CacheRuleKind, EnginePolicy, PrewarmPhase, PrewarmStatus, RamCacheStatus, ServiceMode,
     TelemetrySnapshot, WorkloadProfile,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -273,6 +274,10 @@ pub struct EngineConfig {
     pub running_state_token: Option<u64>,
     /// Interval between background read-cache index checkpoints (`Duration::ZERO` disables).
     pub checkpoint_interval: Duration,
+    /// Size of the RAM level-1 cache in bytes (0 disables it). Clamped to half the physical RAM.
+    pub ram_cache_bytes: u64,
+    /// Lock the RAM cache into physical memory (`VirtualLock`); falls back to smaller/unlocked.
+    pub ram_cache_lock: bool,
 }
 
 impl Default for EngineConfig {
@@ -286,6 +291,8 @@ impl Default for EngineConfig {
             external_state_token: 0,
             running_state_token: None,
             checkpoint_interval: Duration::from_secs(1800),
+            ram_cache_bytes: 0,
+            ram_cache_lock: true,
         }
     }
 }
@@ -352,6 +359,10 @@ pub struct CacheEngine {
     flusher: Mutex<Option<TrickleFlusher>>,
     pool: AlignedBufferPool,
     block_versions: Arc<Vec<AtomicU64>>,
+    /// RAM level-1 cache (see `ram_cache.rs` for the coherence model).
+    ram: Option<RamCache>,
+    #[cfg(feature = "test-hooks")]
+    l1_hook: RwLock<Option<L1Hook>>,
     promo_tx: Arc<Mutex<Option<SyncSender<PromoTask>>>>,
     promo_thread: Mutex<Option<JoinHandle<()>>>,
     promo_inflight: Mutex<HashSet<u64>>,
@@ -380,6 +391,20 @@ pub struct CacheEngine {
     shut_down: AtomicBool,
     pub iscsi_sessions: AtomicUsize,
 }
+
+/// Interleaving points of the RAM L1 paths (feature `test-hooks`).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L1HookPoint {
+    /// Reader: lower-tier read done, L1 fill not yet attempted.
+    AfterLowerRead,
+    /// Writer: L1 updated, lower-tier write not yet started.
+    BeforeLowerWrite,
+    /// Writer: lower-tier write done, L1 post-step not yet run.
+    AfterLowerWrite,
+}
+#[cfg(feature = "test-hooks")]
+pub type L1Hook = Arc<dyn Fn(L1HookPoint, u64) + Send + Sync>;
 
 fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
@@ -643,6 +668,18 @@ impl CacheEngine {
 
         let flusher = TrickleFlusher::start(flusher_ctx.clone(), cfg.fg_idle_gap)?;
 
+        // `OWC_RAM_CACHE_MIB` overrides the configured L1 size (benchmarks, test runs with L1 on).
+        let ram_cfg = std::env::var("OWC_RAM_CACHE_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(cfg.ram_cache_bytes, |m| m.saturating_mul(1024 * 1024));
+        let ram_bytes = ram_cfg.min(max_ram_cache_bytes());
+        let ram = if ram_bytes >= MIN_RAM_CACHE_BYTES {
+            RamCache::new(ram_bytes, block_size as usize, cfg.ram_cache_lock)
+        } else {
+            None
+        };
+
         let ckpt_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let engine = Arc::new(CacheEngine {
             hdd,
@@ -690,6 +727,9 @@ impl CacheEngine {
             checksum_rejects: AtomicU64::new(0),
             shut_down: AtomicBool::new(false),
             iscsi_sessions: AtomicUsize::new(0),
+            ram,
+            #[cfg(feature = "test-hooks")]
+            l1_hook: RwLock::new(None),
         });
 
         let eng_w = Arc::downgrade(&engine);
@@ -1069,9 +1109,135 @@ impl CacheEngine {
         Ok(())
     }
 
+    /// Reads `buf.len()` bytes starting at `offset`. Blocks fully valid in the RAM L1 are served
+    /// from RAM; contiguous runs of other blocks go through the strict 3-tier lookup and are then
+    /// installed in the L1 (conditionally, see `ram_cache.rs`).
+    pub fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let Some(l1) = self.ram.as_ref() else {
+            return self.read_lower(offset, buf);
+        };
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read overflow"))?;
+        if end > self.hdd.capacity_bytes() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "read beyond disk capacity"));
+        }
+        let bs = self.block_size;
+        let first = offset / bs;
+        let last = (end - 1) / bs;
+        // Captured before any lower-tier read of this request: fences fills against clear/UNMAP.
+        let epoch0 = l1.epoch();
+        let mut miss_from: Option<u64> = None;
+        let (mut hit_blocks, mut hit_bytes) = (0u64, 0u64);
+        for b in first..=last {
+            let s = offset.max(b * bs);
+            let e = end.min((b + 1) * bs);
+            let dst = &mut buf[(s - offset) as usize..(e - offset) as usize];
+            if l1.try_read(b, (s - b * bs) as usize, dst) {
+                self.l2_note_l1_hit(b);
+                hit_blocks += 1;
+                hit_bytes += e - s;
+                if let Some(m) = miss_from.take() {
+                    self.read_l1_miss_run(l1, epoch0, offset, end, m, b - 1, buf)?;
+                }
+            } else if miss_from.is_none() {
+                miss_from = Some(b);
+            }
+        }
+        if let Some(m) = miss_from {
+            self.read_l1_miss_run(l1, epoch0, offset, end, m, last, buf)?;
+        }
+        if hit_blocks > 0 {
+            // L1 hits count as cache hits overall (hit rate), and separately in the RAM counters.
+            self.telemetry.read_hits.fetch_add(hit_blocks, Ordering::Relaxed);
+            l1.stats.hits.fetch_add(hit_blocks, Ordering::Relaxed);
+            l1.stats.hit_bytes.fetch_add(hit_bytes, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Installs (or with `None` removes) the L1 interleaving hook.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_l1_hook(&self, hook: Option<L1Hook>) {
+        *self.l1_hook.write() = hook;
+    }
+
+    /// True if the L1 holds an entry for `block`.
+    #[cfg(feature = "test-hooks")]
+    pub fn l1_resident(&self, block: u64) -> bool {
+        self.ram.as_ref().is_some_and(|l1| l1.contains(block))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn l1_hook_call(&self, point: L1HookPoint, block: u64) {
+        let h = self.l1_hook.read().clone();
+        if let Some(h) = h {
+            h(point, block);
+        }
+    }
+
+    /// Keeps the SSD tier learning while the L1 absorbs repeat reads: counts the access in the
+    /// frequency sketch and the L2 S3-FIFO, and promotes blocks that became hot but are not in the
+    /// L2 (e.g. sequential reads below the promotion threshold on their first pass), so the L2 still
+    /// holds the hot set after a restart.
+    fn l2_note_l1_hit(&self, b: u64) {
+        let freq = self.sketch.increment(b);
+        if freq < 2 || self.read_cache.lookup_hit(b).is_some() {
+            return;
+        }
+        let (threshold, bypass) = {
+            let p = self.flusher_ctx.policy.read();
+            (p.sequential_promotion_hits.max(2), p.sequential_bypass)
+        };
+        if bypass || freq < threshold {
+            return;
+        }
+        let rule = self.rules.action_for(b * self.block_size, self.block_size);
+        if rule != RuleAction::Exclude {
+            self.enqueue_promo(b, freq, rule == RuleAction::Pin, None);
+        }
+    }
+
+    /// Reads blocks `rb0..=rb1` (clipped to the request `offset..end`) from the lower tiers into
+    /// the matching part of `buf` and installs them in the L1 if no mutation raced the read.
+    #[allow(clippy::too_many_arguments)]
+    fn read_l1_miss_run(
+        &self,
+        l1: &RamCache,
+        epoch0: u64,
+        offset: u64,
+        end: u64,
+        rb0: u64,
+        rb1: u64,
+        buf: &mut [u8],
+    ) -> io::Result<()> {
+        let bs = self.block_size;
+        let s = offset.max(rb0 * bs);
+        let e = end.min((rb1 + 1) * bs);
+        // Versions must be sampled before the lower read starts (overlay snapshot included).
+        let vers: Vec<u64> = (rb0..=rb1).map(|b| self.version_of(b)).collect();
+        self.read_lower(s, &mut buf[(s - offset) as usize..(e - offset) as usize])?;
+        #[cfg(feature = "test-hooks")]
+        self.l1_hook_call(L1HookPoint::AfterLowerRead, rb0);
+        for (i, b) in (rb0..=rb1).enumerate() {
+            if self.rules.action_for(b * bs, bs) == RuleAction::Exclude {
+                continue;
+            }
+            let bs0 = s.max(b * bs);
+            let be0 = e.min((b + 1) * bs);
+            let src = &buf[(bs0 - offset) as usize..(be0 - offset) as usize];
+            let v = vers[i];
+            l1.fill(b, (bs0 - b * bs) as usize, src, epoch0, || self.version_of(b) == v);
+        }
+        Ok(())
+    }
+
     /// Reads `buf.len()` bytes starting at `offset` using the strict 3-tier lookup:
     /// 1) Write-back journal overlays, 2) SSD read cache pool, 3) HDD.
-    pub fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read_lower(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -1457,7 +1623,56 @@ impl CacheEngine {
         Ok(())
     }
 
+    /// Writes `data` at `offset`. With the RAM L1 enabled the write holds the write gates of all
+    /// touched blocks, updates the L1 before the lower tiers see the data, and fences racing fills
+    /// afterwards (see `ram_cache.rs`).
     pub fn write(&self, offset: u64, data: &[u8], fua: bool) -> io::Result<()> {
+        let Some(l1) = self.ram.as_ref() else {
+            return self.write_lower(offset, data, fua);
+        };
+        if data.is_empty() {
+            return Ok(());
+        }
+        if offset.checked_add(data.len() as u64).map_or(true, |e| e > self.hdd.capacity_bytes()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "write beyond disk capacity"));
+        }
+        let bs = self.block_size;
+        let end = offset + data.len() as u64;
+        let first = offset / bs;
+        let last = (end - 1) / bs;
+        let clip = |b: u64| {
+            let s = offset.max(b * bs);
+            let e = end.min((b + 1) * bs);
+            ((s - b * bs) as usize, (s - offset) as usize, (e - s) as usize)
+        };
+        let _gates = l1.lock_gates(first, last);
+        let mut toks: Vec<(u64, Option<WriteToken>)> = Vec::with_capacity((last - first + 1) as usize);
+        for b in first..=last {
+            let (in_blk, at, n) = clip(b);
+            if self.rules.action_for(b * bs, bs) == RuleAction::Exclude {
+                l1.invalidate(b, in_blk, n, || self.bump_version(b));
+                toks.push((b, None));
+            } else {
+                let t = l1.write_begin(b, in_blk, &data[at..at + n], || self.bump_version(b));
+                toks.push((b, Some(t)));
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        self.l1_hook_call(L1HookPoint::BeforeLowerWrite, first);
+        let r = self.write_lower(offset, data, fua);
+        #[cfg(feature = "test-hooks")]
+        self.l1_hook_call(L1HookPoint::AfterLowerWrite, first);
+        for (b, tok) in toks {
+            let (in_blk, _, n) = clip(b);
+            match tok {
+                Some(t) if r.is_ok() => l1.write_finish(b, in_blk, n, t, || self.bump_version(b)),
+                _ => l1.invalidate(b, in_blk, n, || self.bump_version(b)),
+            }
+        }
+        r
+    }
+
+    fn write_lower(&self, offset: u64, data: &[u8], fua: bool) -> io::Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -1598,11 +1813,17 @@ impl CacheEngine {
             return Ok(0);
         }
         // UNMAP never modifies the HDD, so persisted blocks stay consistent with it and need no mark.
+
+        // UNMAP mutates the logical content: serialize with writes touching the same blocks.
+        let bs = self.block_size;
+        let gate_ranges: Vec<(u64, u64)> =
+            valid.iter().map(|&(o, l)| (o / bs, (o + l - 1) / bs)).collect();
+        let _gates = self.ram.as_ref().map(|l1| l1.lock_gates_ranges(&gate_ranges));
+
         // Discard pending dirty journal overlays first so the flusher skips writing freed blocks.
         let discarded = self.journal.discard_ranges(&valid);
 
         // Fence concurrent promotions and drop cached read blocks covering the unmapped ranges.
-        let bs = self.block_size;
         let inflight_blocks: Vec<u64> = {
             let inf = self.promo_inflight.lock();
             if inf.is_empty() {
@@ -1622,6 +1843,12 @@ impl CacheEngine {
             let invalidated = self.read_cache.invalidate_range(b0, b1, |b| self.bump_version(b));
             if invalidated > 0 {
                 self.note_index_change(invalidated as u64);
+            }
+        }
+        // After the journal discard: also drops fills that raced it with pre-discard overlay data.
+        if let Some(l1) = self.ram.as_ref() {
+            for &(offset, len) in &valid {
+                l1.invalidate_bytes(offset, offset + len, |b| self.bump_version(b));
             }
         }
 
@@ -1724,6 +1951,9 @@ impl CacheEngine {
         let _cg = self.ckpt_lock.lock();
         self.flush_all_dirty()?;
         self.read_cache.clear();
+        if let Some(l1) = self.ram.as_ref() {
+            l1.clear();
+        }
         self.journal.reset_empty();
         self.index_mutations.store(0, Ordering::SeqCst);
         self.flusher_ctx.index_dirty.store(false, Ordering::SeqCst);
@@ -2343,6 +2573,15 @@ impl CacheEngine {
             uptime_secs: self.started_at.elapsed().as_secs(),
             clean_shutdown_state: (sb.flags & FLAG_CLEAN_SHUTDOWN) != 0,
             prewarm: self.prewarm_status(),
+            ram: self.ram.as_ref().map_or_else(Default::default, |l1| RamCacheStatus {
+                capacity_bytes: l1.capacity_bytes(),
+                used_bytes: l1.used_bytes(),
+                locked: l1.is_locked(),
+                hits: l1.stats.hits.load(Ordering::Relaxed),
+                hit_bytes: l1.stats.hit_bytes.load(Ordering::Relaxed),
+                fills: l1.stats.fills.load(Ordering::Relaxed),
+                evictions: l1.stats.evictions.load(Ordering::Relaxed),
+            }),
         }
     }
 
