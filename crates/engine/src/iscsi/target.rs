@@ -9,7 +9,7 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -27,8 +27,6 @@ struct SeqState {
     /// False until the first non-immediate command; lets the first CmdSN be either the login
     /// CmdSN (RFC 3720) or one past it (what some initiators, e.g. the built-in test client, send).
     synced: bool,
-    /// READs dispatched on any connection and not yet answered.
-    reads: usize,
     /// A non-READ PDU is executing; nothing else is dispatched until it is done.
     exclusive: bool,
     /// Incremented by every aborting TMF.
@@ -50,6 +48,9 @@ struct Session {
     exp_cmd_sn: AtomicU32,
     seq: Mutex<SeqState>,
     cv: Condvar,
+    /// READs dispatched on any connection and not yet answered. Incremented under `seq`;
+    /// decremented without it, the lock is only taken for the wake-up on the last one.
+    reads: AtomicUsize,
     failed: AtomicBool,
     conns: Mutex<Vec<Weak<ConnShared>>>,
     /// MaxConnections negotiated by the leading login (1 if the initiator did not offer it).
@@ -71,6 +72,7 @@ impl Session {
             exp_cmd_sn: AtomicU32::new(initial_exp),
             seq: Mutex::new(SeqState { exp: initial_exp, ..Default::default() }),
             cv: Condvar::new(),
+            reads: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             conns: Mutex::new(Vec::new()),
             max_conns: AtomicU32::new(1),
@@ -165,7 +167,7 @@ impl Session {
             }
             self.cv.wait_for(&mut st, SEQ_POLL);
         }
-        st.reads += 1;
+        self.reads.fetch_add(1, Ordering::AcqRel);
         if turn == Turn::Ordered {
             self.advance(&mut st);
             self.cv.notify_all();
@@ -175,9 +177,9 @@ impl Session {
 
     /// A READ counted by `begin_read` was answered (or dropped).
     fn read_done(&self) {
-        let mut st = self.seq.lock();
-        st.reads -= 1;
-        if st.reads == 0 {
+        if self.reads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Taking the lock orders this wake-up after a waiter's check of `reads`.
+            let _g = self.seq.lock();
             self.cv.notify_all();
         }
     }
@@ -187,7 +189,7 @@ impl Session {
     fn begin_exclusive<'a>(&'a self, cmd_sn: Option<u32>, stop: &AtomicBool) -> io::Result<ExclusiveGuard<'a>> {
         let mut st = self.seq.lock();
         let turn = self.wait_turn(&mut st, cmd_sn, stop)?;
-        while st.reads > 0 || st.exclusive {
+        while self.reads.load(Ordering::Acquire) > 0 || st.exclusive {
             if self.is_failed() || stop.load(Ordering::SeqCst) {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
