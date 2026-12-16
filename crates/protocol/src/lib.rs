@@ -204,6 +204,13 @@ fn default_profile() -> WorkloadProfile {
 fn default_iscsi_port() -> u16 {
     DEFAULT_ISCSI_PORT
 }
+/// Default size of the RAM level-1 cache in MiB.
+pub const DEFAULT_RAM_CACHE_MIB: u32 = 4096;
+/// Smallest non-zero RAM level-1 cache size in MiB.
+pub const MIN_RAM_CACHE_MIB: u32 = 64;
+fn default_ram_cache_mib() -> u32 {
+    DEFAULT_RAM_CACHE_MIB
+}
 fn default_attach_msiscsi() -> bool {
     true
 }
@@ -238,6 +245,9 @@ pub struct SetupConfig {
     pub attach_msiscsi: bool,
     #[serde(default = "default_iscsi_port")]
     pub iscsi_port: u16,
+    /// RAM level-1 cache size in MiB (0 = off). Capped at half the physical memory.
+    #[serde(default = "default_ram_cache_mib")]
+    pub ram_cache_mib: u32,
 }
 
 impl Default for SetupConfig {
@@ -258,6 +268,7 @@ impl Default for SetupConfig {
             rules: Vec::new(),
             attach_msiscsi: default_attach_msiscsi(),
             iscsi_port: default_iscsi_port(),
+            ram_cache_mib: default_ram_cache_mib(),
         }
     }
 }
@@ -358,6 +369,25 @@ pub struct TelemetrySnapshot {
     pub clean_shutdown_state: bool,
     #[serde(default)]
     pub prewarm: PrewarmStatus,
+    /// RAM level-1 cache counters (all zero when the L1 is disabled).
+    #[serde(default)]
+    pub ram: RamCacheStatus,
+}
+
+/// Telemetry of the RAM level-1 cache.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RamCacheStatus {
+    /// Effective L1 size (may be smaller than configured after a lock fallback).
+    pub capacity_bytes: u64,
+    pub used_bytes: u64,
+    /// True if the L1 memory is locked into physical RAM.
+    pub locked: bool,
+    /// Blocks served from the L1.
+    pub hits: u64,
+    pub hit_bytes: u64,
+    /// Fills from the lower tiers that installed data.
+    pub fills: u64,
+    pub evictions: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -538,6 +568,7 @@ mod tests {
             rules: vec![CacheRuleKind::ExcludeExtension("mkv".into())],
             attach_msiscsi: true,
             iscsi_port: 3260,
+            ram_cache_mib: 2048,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: SetupConfig = serde_json::from_str(&json).unwrap();

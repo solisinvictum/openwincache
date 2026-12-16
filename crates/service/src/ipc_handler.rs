@@ -244,6 +244,7 @@ mod tests {
             cache_mode: CacheMode::WriteThrough,
             profile: WorkloadProfile::Balanced,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         })
         .unwrap();

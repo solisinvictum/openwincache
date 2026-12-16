@@ -1038,6 +1038,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rules: prev_same_hdd.map(|c| c.rules).unwrap_or_default(),
                     attach_msiscsi: true,
                     iscsi_port: DEFAULT_ISCSI_PORT,
+                    ram_cache_mib: openwincache_protocol::DEFAULT_RAM_CACHE_MIB,
                 };
                 a.set_wizard_busy(true);
                 a.set_wizard_error("".into());

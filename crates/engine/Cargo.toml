@@ -8,6 +8,8 @@ license.workspace = true
 # Per-phase timing of the iSCSI target hot path, written to %ProgramData%\OpenWinCache\logs\iscsi-timing.log.
 # Diagnostics only, off by default.
 iscsi-timing = []
+# Deterministic interleaving hooks for the RAM L1 coherence tests. Never enable in release builds.
+test-hooks = []
 
 [dependencies]
 openwincache-protocol.workspace = true

@@ -507,6 +507,18 @@ impl ServiceRuntime {
     }
 
     fn validate_config(&self, cfg: &SetupConfig) -> Result<()> {
+        if cfg.ram_cache_mib != 0 {
+            if cfg.ram_cache_mib < openwincache_protocol::MIN_RAM_CACHE_MIB {
+                bail!("RAM cache must be 0 (off) or at least {} MiB", openwincache_protocol::MIN_RAM_CACHE_MIB);
+            }
+            let max = openwincache_engine::ram_cache::max_ram_cache_bytes();
+            // The default is clamped by the engine on small machines instead of failing old configs.
+            if cfg.ram_cache_mib != openwincache_protocol::DEFAULT_RAM_CACHE_MIB
+                && cfg.ram_cache_mib as u64 * 1024 * 1024 > max
+            {
+                bail!("RAM cache may use at most half of the physical memory ({} MiB)", max / (1024 * 1024));
+            }
+        }
         match &cfg.cache_backend {
             CacheBackendKind::CacheFile { path } => {
                 if path.trim().is_empty() {
@@ -595,6 +607,7 @@ impl ServiceRuntime {
                 policy: cfg.policy.clone(),
                 iscsi_endpoint: format!("127.0.0.1:{port}"),
                 fg_idle_gap: Duration::from_millis(15),
+                ram_cache_bytes: cfg.ram_cache_mib as u64 * 1024 * 1024,
                 ..Default::default()
             },
         )?;
@@ -757,6 +770,8 @@ impl ServiceRuntime {
                     // restart still reloads cleanly on the next boot.
                     running_state_token: Some(TOKEN_OFFLINE_REBOOT),
                     checkpoint_interval: Duration::from_secs(1800),
+                    ram_cache_bytes: cfg.ram_cache_mib as u64 * 1024 * 1024,
+                    ram_cache_lock: true,
                 },
             )?;
             opened_engine = Some(engine.clone());
@@ -768,6 +783,9 @@ impl ServiceRuntime {
                 was_already_offline,
                 used_mib = tel.cache_used_bytes / (1024 * 1024),
                 cap_mib = tel.cache_capacity_bytes / (1024 * 1024),
+                ram_requested_mib = cfg.ram_cache_mib,
+                ram_mib = tel.ram.capacity_bytes / (1024 * 1024),
+                ram_locked = tel.ram.locked,
                 "OpenWinCache production engine initialized"
             );
             if !pre_mounts.is_empty() {
@@ -1450,6 +1468,7 @@ mod tests {
             cache_mode: CacheMode::WriteThrough,
             profile: WorkloadProfile::GamingAndApps,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         let msg = rt.apply_setup(cfg).unwrap();
@@ -1469,6 +1488,7 @@ mod tests {
             target_drive_letters: vec!["D:".into()],
             cache_size_gb: 16,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         assert!(rt.apply_setup(bad_file).is_err());
@@ -1478,6 +1498,7 @@ mod tests {
             cache_backend: CacheBackendKind::DedicatedPartition { disk_number: 2, partition_number: 1 },
             target_hdd_disk: 2,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         assert!(rt.apply_setup(bad_part).is_err());
@@ -1487,6 +1508,7 @@ mod tests {
             target_hdd_disk: 2,
             cache_size_gb: 128,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         rt.apply_setup(good_part).unwrap();
@@ -1529,6 +1551,7 @@ mod tests {
             cache_mode: CacheMode::WriteBack,
             profile: WorkloadProfile::Balanced,
             iscsi_port: 0,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         rt.apply_setup(initial_cfg).unwrap();
@@ -1544,6 +1567,7 @@ mod tests {
             cache_mode: CacheMode::WriteBack,
             profile: WorkloadProfile::Balanced,
             iscsi_port: busy_port,
+            ram_cache_mib: 0,
             ..Default::default()
         };
         assert!(rt.apply_setup(failing_cfg).is_err());
@@ -1580,6 +1604,7 @@ mod tests {
             target_hdd_disk: 2,
             cache_size_gb: 8,
             iscsi_port: port,
+            ram_cache_mib: 0,
             ..Default::default()
         }
     }
