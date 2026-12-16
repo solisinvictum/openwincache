@@ -638,6 +638,9 @@ impl ServiceRuntime {
                 ram_defer_write: cfg.ram_defer_write,
                 ram_write_pct: cfg.ram_write_pct,
                 ram_defer_latency: Duration::from_secs(cfg.ram_defer_latency_secs as u64),
+                ram_flush_mode: cfg.ram_flush_mode,
+                ram_flush_ignore_idle: cfg.ram_flush_ignore_idle,
+                ram_free_on_written: cfg.ram_free_on_written,
                 ..Default::default()
             },
         )?;
@@ -819,6 +822,9 @@ impl ServiceRuntime {
                     ram_defer_write: cfg.ram_defer_write,
                     ram_write_pct: cfg.ram_write_pct,
                     ram_defer_latency: Duration::from_secs(cfg.ram_defer_latency_secs as u64),
+                    ram_flush_mode: cfg.ram_flush_mode,
+                    ram_flush_ignore_idle: cfg.ram_flush_ignore_idle,
+                    ram_free_on_written: cfg.ram_free_on_written,
                 },
             )?;
             opened_engine = Some(engine.clone());
@@ -836,6 +842,8 @@ impl ServiceRuntime {
                 ram_locked = tel.ram.locked,
                 ram_defer_write = tel.ram.defer_write,
                 ram_write_space_mib = tel.ram.write_space_bytes / (1024 * 1024),
+                ram_flush_mode = ?tel.ram.flush_mode,
+                ram_free_on_written = tel.ram.free_on_written,
                 "OpenWinCache production engine initialized"
             );
             if !pre_mounts.is_empty() {

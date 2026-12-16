@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub use openwincache_protocol::RamFlushMode;
+
 /// Result of one flush tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
@@ -130,10 +132,150 @@ impl Drop for RamFlusher {
     }
 }
 
+/// Foreground I/O pause after which the disk counts as idle.
+pub const IDLE_AFTER_MS: u64 = 1000;
+/// Upper bound of the averaging window of [`RamFlushMode::Average`].
+pub const AVERAGE_WINDOW_MAX_MS: u64 = 120_000;
+
+/// State the flush policy decides on (all sizes in dirty blocks).
+#[derive(Clone, Copy, Debug)]
+pub struct FlushInput {
+    pub mode: RamFlushMode,
+    pub dirty: usize,
+    /// Write space (maximum number of dirty blocks).
+    pub cap: usize,
+    pub now_ms: u64,
+    /// Start of the current latency interval (Native timer).
+    pub period_start_ms: u64,
+    pub latency_ms: u64,
+    /// No foreground I/O for [`IDLE_AFTER_MS`].
+    pub idle: bool,
+    /// Intelligent/Buffer: threshold flushes also while busy.
+    pub ignore_idle: bool,
+    /// Interval between two flusher ticks.
+    pub tick_ms: u64,
+}
+
+/// What one tick flushes: the `count` oldest dirty blocks. `period_due` means the latency
+/// interval expired; the caller restarts it after the flush succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlushPlan {
+    pub count: usize,
+    pub period_due: bool,
+}
+
+/// Flush policy of the write modes (modelled on PrimoCache, see [`RamFlushMode`]).
+///
+/// Every mode flushes urgently when the write space is at least 95 % full (down to 80 %), so
+/// writers waiting for space make progress even while the threshold flushes wait for idle.
+pub fn flush_plan(i: &FlushInput) -> FlushPlan {
+    let (dirty, cap) = (i.dirty, i.cap.max(1));
+    if dirty == 0 {
+        return FlushPlan { count: 0, period_due: false };
+    }
+    let urgent = if dirty * 20 >= cap * 19 { dirty.saturating_sub(cap * 4 / 5) } else { 0 };
+    let gate = i.idle || i.ignore_idle;
+    let mut count = urgent;
+    let mut period_due = false;
+    match i.mode {
+        RamFlushMode::Average => {
+            let window = i.latency_ms.clamp(1, AVERAGE_WINDOW_MAX_MS);
+            let share = (dirty as u64 * i.tick_ms.max(1)).div_ceil(window) as usize;
+            count = count.max(share.max(1));
+        }
+        mode => {
+            period_due = i.now_ms.saturating_sub(i.period_start_ms) >= i.latency_ms;
+            if period_due {
+                count = dirty;
+            }
+            match mode {
+                RamFlushMode::Intelligent if gate && dirty * 10 >= cap * 9 => {
+                    count = count.max((cap * 15).div_ceil(100));
+                }
+                RamFlushMode::IdleFlush if i.idle => count = dirty,
+                RamFlushMode::Buffer if gate && dirty * 10 >= cap * 4 => {
+                    count = count.max(dirty.saturating_sub(cap / 5));
+                }
+                _ => {}
+            }
+        }
+    }
+    FlushPlan { count: count.min(dirty), period_due }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn inp(mode: RamFlushMode, dirty: usize, age_ms: u64, idle: bool) -> FlushInput {
+        FlushInput {
+            mode,
+            dirty,
+            cap: 1000,
+            now_ms: 100_000 + age_ms,
+            period_start_ms: 100_000,
+            latency_ms: 10_000,
+            idle,
+            ignore_idle: false,
+            tick_ms: 1000,
+        }
+    }
+
+    #[test]
+    fn native_flushes_everything_when_the_interval_expires() {
+        use RamFlushMode::*;
+        for m in [Native, Intelligent, IdleFlush, Buffer] {
+            assert_eq!(flush_plan(&inp(m, 100, 9_999, false)).count, 0, "{m:?}");
+            assert_eq!(flush_plan(&inp(m, 100, 10_000, false)), FlushPlan { count: 100, period_due: true }, "{m:?}");
+        }
+        assert_eq!(flush_plan(&inp(Native, 300, 0, true)).count, 0, "Native ignores idle");
+    }
+
+    #[test]
+    fn urgent_flush_in_every_mode() {
+        use RamFlushMode::*;
+        for m in [Native, Intelligent, IdleFlush, Buffer, Average] {
+            assert!(flush_plan(&inp(m, 950, 0, false)).count >= 150, "{m:?}");
+            if m != Average {
+                assert_eq!(flush_plan(&inp(m, 949, 0, false)).count, 0, "{m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn intelligent_threshold_waits_for_idle_unless_ignored() {
+        let p = inp(RamFlushMode::Intelligent, 900, 0, false);
+        assert_eq!(flush_plan(&p).count, 0);
+        assert_eq!(flush_plan(&FlushInput { idle: true, ..p }).count, 150);
+        assert_eq!(flush_plan(&FlushInput { ignore_idle: true, ..p }).count, 150);
+        assert_eq!(flush_plan(&inp(RamFlushMode::Intelligent, 899, 0, true)).count, 0);
+    }
+
+    #[test]
+    fn idle_flush_empties_when_idle() {
+        assert_eq!(flush_plan(&inp(RamFlushMode::IdleFlush, 7, 0, true)).count, 7);
+        assert_eq!(flush_plan(&inp(RamFlushMode::IdleFlush, 7, 0, false)).count, 0);
+    }
+
+    #[test]
+    fn buffer_keeps_80_percent_free() {
+        assert_eq!(flush_plan(&inp(RamFlushMode::Buffer, 400, 0, true)).count, 200);
+        assert_eq!(flush_plan(&inp(RamFlushMode::Buffer, 399, 0, true)).count, 0);
+        assert_eq!(flush_plan(&inp(RamFlushMode::Buffer, 600, 0, false)).count, 0);
+    }
+
+    #[test]
+    fn average_spreads_over_the_window() {
+        // 10 s latency, 1 s ticks: a tenth per tick, at least one block, no interval burst.
+        assert_eq!(flush_plan(&inp(RamFlushMode::Average, 500, 0, false)).count, 50);
+        assert_eq!(flush_plan(&inp(RamFlushMode::Average, 3, 0, false)).count, 1);
+        assert_eq!(flush_plan(&inp(RamFlushMode::Average, 500, 50_000, false)), FlushPlan { count: 50, period_due: false });
+        // The window is capped at 120 s.
+        let p = FlushInput { latency_ms: 3_600_000, ..inp(RamFlushMode::Average, 600, 0, false) };
+        assert_eq!(flush_plan(&p).count, 5);
+        assert_eq!(flush_plan(&inp(RamFlushMode::Average, 0, 0, true)).count, 0);
+    }
 
     #[test]
     fn kick_runs_tick_and_progress_repeats() {
