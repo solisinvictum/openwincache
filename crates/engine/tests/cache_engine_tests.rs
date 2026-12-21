@@ -771,6 +771,38 @@ fn unaligned_multiblock_cold_miss_reads_edges_whole_in_one_hdd_read() {
 }
 
 #[test]
+fn backlogged_promoter_never_rereads_foreground_miss_blocks_from_hdd() {
+    let (hdd, _) = mk_devs(64, 64, 0, 0, 0);
+    // Slow SSD: the promoter falls far behind a cold sequential stream.
+    let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+        capacity_bytes: 64 * 1024 * 1024,
+        backing: Backing::Memory,
+        latency_us: 3000,
+        ..Default::default()
+    })
+    .unwrap();
+    let img = pattern_hdd(&hdd, 512);
+    let mut policy = EnginePolicy::default();
+    policy.sequential_bypass = false;
+    policy.sequential_promotion_hits = 1;
+    policy.readahead_blocks = 0;
+    let eng = CacheEngine::new(hdd.clone(), ssd, EngineConfig { policy, ..Default::default() }).unwrap();
+    let r0 = hdd.stats().reads();
+    let mut buf = vec![0u8; 1 << 20];
+    for i in 0..32u64 {
+        let off = i << 20;
+        eng.read(off, &mut buf).unwrap();
+        assert_eq!(buf, img[off as usize..(off as usize) + (1 << 20)]);
+    }
+    assert!(
+        eng.wait_promotions_idle(Duration::from_secs(30)),
+        "async promotions did not settle within 30s"
+    );
+    assert_eq!(hdd.stats().reads() - r0, 32, "one HDD read per 1 MiB request, no promo re-reads");
+    eng.shutdown().unwrap();
+}
+
+#[test]
 fn partial_miss_on_block_with_dirty_overlay_is_not_promoted_from_stale_hdd() {
     if defer_forced() {
         return;

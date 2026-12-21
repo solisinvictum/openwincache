@@ -714,7 +714,9 @@ impl CacheEngine {
             },
             flusher_ctx,
             flusher: Mutex::new(Some(flusher)),
-            pool: AlignedBufferPool::new(64, block_size as usize),
+            // One buffer per queued promotion: a foreground miss hands its data to the promoter
+            // instead of letting the promo worker read the block from the HDD a second time.
+            pool: AlignedBufferPool::new(PROMO_QUEUE_CAP, block_size as usize),
             block_versions,
             promo_tx,
             promo_thread: Mutex::new(None),
@@ -1515,29 +1517,37 @@ impl CacheEngine {
                         let block_rule = miss_rules[k];
                         if miss_cache[k] {
                             let valid_len = hdd_cap.saturating_sub(block_start).min(bs) as usize;
-                            let prefetched = if block_start >= read_start
+                            let pin = block_rule == RuleAction::Pin;
+                            if block_start >= read_start
                                 && block_start + valid_len as u64 <= read_end
                                 && self.version_of(bk) == miss_vers[k]
                                 && overlays.is_empty()
                             {
-                                self.pool.try_acquire().map(|mut pbuf| {
-                                    let src: &[u8] = if extended {
-                                        let s = (block_start - read_start) as usize;
-                                        &tls_buf[s..s + valid_len]
-                                    } else {
-                                        let s = (block_start - offset) as usize;
-                                        &buf[s..s + valid_len]
-                                    };
-                                    pbuf[..valid_len].copy_from_slice(src);
-                                    if valid_len < bs as usize {
-                                        pbuf[valid_len..].fill(0);
+                                match self.pool.try_acquire() {
+                                    Some(mut pbuf) => {
+                                        let src: &[u8] = if extended {
+                                            let s = (block_start - read_start) as usize;
+                                            &tls_buf[s..s + valid_len]
+                                        } else {
+                                            let s = (block_start - offset) as usize;
+                                            &buf[s..s + valid_len]
+                                        };
+                                        pbuf[..valid_len].copy_from_slice(src);
+                                        if valid_len < bs as usize {
+                                            pbuf[valid_len..].fill(0);
+                                        }
+                                        self.enqueue_promo(bk, miss_freqs[k], pin, Some((miss_vers[k], pbuf)));
                                     }
-                                    (miss_vers[k], pbuf)
-                                })
+                                    // Promoter backlogged: drop instead of re-reading the block from
+                                    // the HDD (that seek would slow down the foreground stream).
+                                    None if !pin => {
+                                        self.telemetry.promotions_dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    None => self.enqueue_promo(bk, miss_freqs[k], pin, None),
+                                }
                             } else {
-                                None
-                            };
-                            self.enqueue_promo(bk, miss_freqs[k], block_rule == RuleAction::Pin, prefetched);
+                                self.enqueue_promo(bk, miss_freqs[k], pin, None);
+                            }
                         } else {
                             self.telemetry.sequential_bypasses.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1629,6 +1639,8 @@ impl CacheEngine {
                 return Ok(());
             }
         }
+        // Pool empty = promoter backlogged: skip the promotion rather than paying a second seek.
+        let drop_promo = cache_it && clean_before && block_rule != RuleAction::Pin;
 
         let io_t = Instant::now();
         self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + n])?;
@@ -1636,21 +1648,24 @@ impl CacheEngine {
         self.telemetry.bytes_read_from_hdd.fetch_add(n as u64, Ordering::Relaxed);
 
         if cache_it {
-            let prefetched = if copy_start == block_start
+            let mut prefetched = None;
+            if copy_start == block_start
                 && n == valid_len
                 && self.version_of(b) == ver_before
                 && clean_before
             {
-                self.pool.try_acquire().map(|mut pbuf| {
+                prefetched = self.pool.try_acquire().map(|mut pbuf| {
                     pbuf[..valid_len].copy_from_slice(&buf[dst_off..dst_off + valid_len]);
                     if valid_len < bs as usize {
                         pbuf[valid_len..].fill(0);
                     }
                     (ver_before, pbuf)
-                })
-            } else {
-                None
-            };
+                });
+            }
+            if prefetched.is_none() && drop_promo && self.pool.available() == 0 {
+                self.telemetry.promotions_dropped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             self.enqueue_promo(b, freq, block_rule == RuleAction::Pin, prefetched);
         } else {
             self.telemetry.sequential_bypasses.fetch_add(1, Ordering::Relaxed);
