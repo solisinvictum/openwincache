@@ -714,6 +714,95 @@ fn multiblock_cold_miss_coalesces_hdd_read_and_promotes_without_second_hdd_read(
     eng.shutdown().unwrap();
 }
 
+fn pattern_hdd(hdd: &VirtualDisk, blocks: u64) -> Vec<u8> {
+    let mut img = vec![0u8; (blocks * 65536) as usize];
+    for (i, x) in img.iter_mut().enumerate() {
+        *x = (i as u32).wrapping_mul(2654435761).rotate_right(13) as u8;
+    }
+    hdd.write_at(0, &img).unwrap();
+    img
+}
+
+#[test]
+fn partial_block_cold_miss_reads_hdd_once_and_promotes_whole_block() {
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    let img = pattern_hdd(&hdd, 8);
+    let eng = CacheEngine::new(hdd.clone(), ssd, EngineConfig::default()).unwrap();
+    let r0 = hdd.stats().reads();
+
+    // Single-block path: 4 KiB in the middle of block 3.
+    let off = 3 * 65536 + 8192;
+    let mut buf = vec![0u8; 4096];
+    eng.read(off, &mut buf).unwrap();
+    assert_eq!(buf, img[off as usize..off as usize + 4096]);
+    wait_for_promos(&eng);
+    assert_eq!(hdd.stats().reads() - r0, 1, "partial miss + promotion must cost exactly one HDD read");
+
+    // Whole block 3 must now be served from the SSD with the right content.
+    let r1 = hdd.stats().reads();
+    let mut blk = vec![0u8; 65536];
+    eng.read(3 * 65536, &mut blk).unwrap();
+    assert_eq!(blk, img[3 * 65536..4 * 65536]);
+    assert_eq!(hdd.stats().reads(), r1, "promoted block must hit");
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn unaligned_multiblock_cold_miss_reads_edges_whole_in_one_hdd_read() {
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    let img = pattern_hdd(&hdd, 8);
+    let eng = CacheEngine::new(hdd.clone(), ssd, EngineConfig::default()).unwrap();
+    let r0 = hdd.stats().reads();
+
+    // 128 KiB starting 32 KiB into block 1: block 1 tail, block 2 whole, block 3 head.
+    let off = 65536 + 32768;
+    let mut buf = vec![0u8; 131072];
+    eng.read(off, &mut buf).unwrap();
+    assert_eq!(buf, img[off as usize..off as usize + 131072]);
+    wait_for_promos(&eng);
+    assert_eq!(hdd.stats().reads() - r0, 1, "one coalesced HDD read, no promo re-reads");
+
+    let r1 = hdd.stats().reads();
+    let mut warm = vec![0u8; 3 * 65536];
+    eng.read(65536, &mut warm).unwrap();
+    assert_eq!(warm, img[65536..4 * 65536]);
+    assert_eq!(hdd.stats().reads(), r1, "blocks 1..=3 must all be cached whole");
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn partial_miss_on_block_with_dirty_overlay_is_not_promoted_from_stale_hdd() {
+    if defer_forced() {
+        return;
+    }
+    let (hdd, ssd) = mk_devs(8, 8, 0, 0, 0);
+    let mut img = pattern_hdd(&hdd, 8);
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig { cache_mode: CacheMode::WriteBack, ..Default::default() },
+    )
+    .unwrap();
+    eng.pause_flusher(true);
+    // Dirty 4 KiB at the start of block 2 (journal only), then read a different part of block 2.
+    let new = vec![0xEEu8; 4096];
+    eng.write(2 * 65536, &new, false).unwrap();
+    img[2 * 65536..2 * 65536 + 4096].copy_from_slice(&new);
+    let mut buf = vec![0u8; 4096];
+    eng.read(2 * 65536 + 16384, &mut buf).unwrap();
+    assert_eq!(buf, img[2 * 65536 + 16384..2 * 65536 + 20480]);
+    wait_for_promos(&eng);
+    // Reading the whole block must return the merged (new) data, never stale HDD data.
+    let mut blk = vec![0u8; 65536];
+    eng.read(2 * 65536, &mut blk).unwrap();
+    assert_eq!(blk, img[2 * 65536..3 * 65536]);
+    eng.pause_flusher(false);
+    eng.shutdown().unwrap();
+    let mut after = vec![0u8; 65536];
+    hdd.read_at(2 * 65536, &mut after).unwrap();
+    assert_eq!(after, img[2 * 65536..3 * 65536], "flushed HDD content");
+}
+
 #[test]
 fn clean_shutdown_when_buffer_empty_skips_redundant_hdd_flush_and_index_rewrite() {
     let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);

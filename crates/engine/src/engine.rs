@@ -1626,29 +1626,67 @@ impl CacheEngine {
                     let copy_end = end.min((b + miss_len as u64) * bs);
                     let dst_off = (copy_start - offset) as usize;
                     let total_n = (copy_end - copy_start) as usize;
+                    let hdd_cap = self.hdd.capacity_bytes();
+
+                    // Decide caching before the HDD read so partially covered edge blocks of the
+                    // run can be read whole (one larger sequential read) and promoted without a
+                    // second seek in the promo worker. Overlay state is sampled before the read
+                    // (see `read_miss_block`).
+                    let mut miss_rules = [RuleAction::None; MAX_COALESCE_BLOCKS];
+                    let mut miss_cache = [false; MAX_COALESCE_BLOCKS];
+                    for k in 0..miss_len {
+                        miss_rules[k] = self.rules.action_for((b + k as u64) * bs, bs);
+                        miss_cache[k] = should_cache_read(stream, miss_freqs[k], policy, miss_rules[k]);
+                    }
+                    let last_k = miss_len - 1;
+                    let run_end = ((b + miss_len as u64) * bs).min(hdd_cap);
+                    let extend_head = copy_start > run_start
+                        && miss_cache[0]
+                        && overlays.is_empty()
+                        && !self.journal.block_has_overlay(b);
+                    let extend_tail = copy_end < run_end
+                        && miss_cache[last_k]
+                        && overlays.is_empty()
+                        && !self.journal.block_has_overlay(b + last_k as u64);
+                    let read_start = if extend_head { run_start } else { copy_start };
+                    let read_end = if extend_tail { run_end } else { copy_end };
+                    let read_n = (read_end - read_start) as usize;
 
                     self.telemetry.read_misses.fetch_add(miss_len as u64, Ordering::Relaxed);
                     let io_t = Instant::now();
-                    self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + total_n])?;
+                    let extended = read_start != copy_start || read_end != copy_end;
+                    if extended {
+                        // tls_buf holds up to MAX_COALESCE_BLOCKS blocks; the run never exceeds that.
+                        let scratch = &mut tls_buf[..read_n];
+                        self.hdd.read_at(read_start, scratch)?;
+                        let so = (copy_start - read_start) as usize;
+                        buf[dst_off..dst_off + total_n].copy_from_slice(&scratch[so..so + total_n]);
+                    } else {
+                        self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + total_n])?;
+                    }
                     self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
-                    self.telemetry.bytes_read_from_hdd.fetch_add(total_n as u64, Ordering::Relaxed);
+                    self.telemetry.bytes_read_from_hdd.fetch_add(read_n as u64, Ordering::Relaxed);
 
-                    let hdd_cap = self.hdd.capacity_bytes();
                     for k in 0..miss_len {
                         let bk = b + k as u64;
                         let block_start = bk * bs;
-                        let block_rule = self.rules.action_for(block_start, bs);
-                        if should_cache_read(stream, miss_freqs[k], policy, block_rule) {
+                        let block_rule = miss_rules[k];
+                        if miss_cache[k] {
                             let valid_len = hdd_cap.saturating_sub(block_start).min(bs) as usize;
-                            let prefetched = if block_start >= copy_start
-                                && block_start + valid_len as u64 <= copy_end
+                            let prefetched = if block_start >= read_start
+                                && block_start + valid_len as u64 <= read_end
                                 && self.version_of(bk) == miss_vers[k]
                                 && overlays.is_empty()
                             {
                                 self.pool.try_acquire().map(|mut pbuf| {
-                                    let b_dst = (block_start - offset) as usize;
-                                    pbuf[..valid_len]
-                                        .copy_from_slice(&buf[b_dst..b_dst + valid_len]);
+                                    let src: &[u8] = if extended {
+                                        let s = (block_start - read_start) as usize;
+                                        &tls_buf[s..s + valid_len]
+                                    } else {
+                                        let s = (block_start - offset) as usize;
+                                        &buf[s..s + valid_len]
+                                    };
+                                    pbuf[..valid_len].copy_from_slice(src);
                                     if valid_len < bs as usize {
                                         pbuf[valid_len..].fill(0);
                                     }
@@ -1736,20 +1774,45 @@ impl CacheEngine {
         let dst_off = (copy_start - offset) as usize;
         let n = (copy_end - copy_start) as usize;
         let ver_before = self.version_of(b);
+        let block_rule = self.rules.action_for(block_start, bs);
+        let cache_it = should_cache_read(stream, freq, policy, block_rule);
+        let valid_len = self.hdd.capacity_bytes().saturating_sub(block_start).min(bs) as usize;
+        // Checked BEFORE the HDD read: with no overlay at this point the HDD holds the current
+        // block, and any later write bumps the version (re-checked by `promote_block`). Checking
+        // after the read would race with a flush that completes in between (stale HDD data).
+        let clean_before = !self.journal.block_has_overlay(b);
 
         self.telemetry.read_misses.fetch_add(1, Ordering::Relaxed);
+
+        // Partial-block miss that will be promoted: read the whole block once and hand it to the
+        // promoter, instead of a small read now plus a second 64 KiB seek in the promo worker.
+        if cache_it && clean_before && (copy_start != block_start || n != valid_len) {
+            if let Some(mut pbuf) = self.pool.try_acquire() {
+                let io_t = Instant::now();
+                self.hdd.read_at(block_start, &mut pbuf[..valid_len])?;
+                self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
+                self.telemetry.bytes_read_from_hdd.fetch_add(valid_len as u64, Ordering::Relaxed);
+                if valid_len < bs as usize {
+                    pbuf[valid_len..].fill(0);
+                }
+                let in_blk = (copy_start - block_start) as usize;
+                buf[dst_off..dst_off + n].copy_from_slice(&pbuf[in_blk..in_blk + n]);
+                let prefetched = (self.version_of(b) == ver_before).then_some((ver_before, pbuf));
+                self.enqueue_promo(b, freq, block_rule == RuleAction::Pin, prefetched);
+                return Ok(());
+            }
+        }
+
         let io_t = Instant::now();
         self.hdd.read_at(copy_start, &mut buf[dst_off..dst_off + n])?;
         self.flusher_ctx.record_hdd_latency_us(io_t.elapsed().as_micros() as u64);
         self.telemetry.bytes_read_from_hdd.fetch_add(n as u64, Ordering::Relaxed);
 
-        let block_rule = self.rules.action_for(block_start, bs);
-        if should_cache_read(stream, freq, policy, block_rule) {
-            let valid_len = self.hdd.capacity_bytes().saturating_sub(block_start).min(bs) as usize;
+        if cache_it {
             let prefetched = if copy_start == block_start
                 && n == valid_len
                 && self.version_of(b) == ver_before
-                && !self.journal.has_dirty()
+                && clean_before
             {
                 self.pool.try_acquire().map(|mut pbuf| {
                     pbuf[..valid_len].copy_from_slice(&buf[dst_off..dst_off + valid_len]);
