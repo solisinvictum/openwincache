@@ -526,6 +526,15 @@ impl WriteBackJournal {
         discarded_bytes
     }
 
+    /// True if any overlay (dirty, not yet flushed) still references `block`. Cheap: no SSD read,
+    /// lock-free when the journal is clean. Conservative: UNMAP'd segments may still count.
+    pub fn block_has_overlay(&self, block: u64) -> bool {
+        if !self.has_overlays.load(Ordering::Acquire) {
+            return false;
+        }
+        self.state.read().by_block.get(&block).is_some_and(|v| !v.is_empty())
+    }
+
     /// Overlays intersecting `[start, start+len)` in sequence order, clipped, with data read from the
     /// SSD. Marks the overlays as read-after-write (promotion filter).
     pub fn snapshot_overlays(&self, start: u64, len: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
