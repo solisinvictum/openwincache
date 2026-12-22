@@ -128,25 +128,25 @@ impl IocpFile {
                 }
                 io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32)
             })?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut joins = Vec::new();
-        for i in 0..threads.max(1) {
-            let p = SendHandle::new(port);
-            let stop = stop.clone();
-            joins.push(
-                std::thread::Builder::new()
-                    .name(format!("owc-iocp-{i}"))
-                    .spawn(move || completion_loop(p, stop))?,
-            );
-        }
-        Ok(IocpFile {
+        // Build the file first: if a thread spawn fails, dropping it stops the threads already
+        // started and closes the port and the handle instead of leaking them.
+        let file = IocpFile {
             handle: SendHandle::new(h),
             port: SendHandle::new(port),
-            stop,
-            threads: Mutex::new(joins),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Mutex::new(Vec::new()),
             n_threads: threads.max(1),
             align,
-        })
+        };
+        for i in 0..file.n_threads {
+            let p = SendHandle::new(port);
+            let stop = file.stop.clone();
+            let t = std::thread::Builder::new()
+                .name(format!("owc-iocp-{i}"))
+                .spawn(move || completion_loop(p, stop))?;
+            file.threads.lock().push(t);
+        }
+        Ok(file)
     }
 
     pub fn raw_handle(&self) -> HANDLE {
@@ -358,16 +358,18 @@ impl Drop for IocpFile {
 }
 
 /// Unaligned read/write on top of an unbuffered `IocpFile` using bounce buffers.
-/// Unaligned writes are read-modify-write, serialized by `rmw`.
+/// Unaligned writes are read-modify-write and hold `rmw` exclusively; every other write holds it
+/// shared, so aligned writes stay concurrent but can never land between the read and the
+/// write-back of an RMW (which would restore the stale sector image over them).
 pub struct AlignedIo {
     pub file: IocpFile,
-    rmw: Mutex<()>,
+    rmw: parking_lot::RwLock<()>,
     sector: u64,
 }
 
 impl AlignedIo {
     pub fn new(file: IocpFile, sector: u64) -> Self {
-        AlignedIo { file, rmw: Mutex::new(()), sector: sector.max(1) }
+        AlignedIo { file, rmw: parking_lot::RwLock::new(()), sector: sector.max(1) }
     }
 
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -384,7 +386,7 @@ impl AlignedIo {
             return self.file.read_at_raw(offset, buf);
         }
         let start = offset / s * s;
-        let end = (offset + buf.len() as u64).div_ceil(s) * s;
+        let end = sector_end(offset, buf.len(), s)?;
         let mut bounce = AlignedBuffer::new((end - start) as usize);
         self.file.read_at_raw(start, &mut bounce)?;
         let o = (offset - start) as usize;
@@ -403,13 +405,14 @@ impl AlignedIo {
             && (buf.len() as u64) % s == 0
             && (buf.as_ptr() as usize) % align == 0
         {
+            let _g = self.rmw.read();
             return self.file.write_at_raw(offset, buf);
         }
         let start = offset / s * s;
-        let end = (offset + buf.len() as u64).div_ceil(s) * s;
+        let end = sector_end(offset, buf.len(), s)?;
         let mut bounce = AlignedBuffer::new((end - start) as usize);
         let aligned = start == offset && end == offset + buf.len() as u64;
-        let _g = if aligned { None } else { Some(self.rmw.lock()) };
+        let (_r, _w) = if aligned { (Some(self.rmw.read()), None) } else { (None, Some(self.rmw.write())) };
         if !aligned {
             self.file.read_at_raw(start, &mut bounce)?;
         }
@@ -436,6 +439,7 @@ impl AlignedIo {
                     && (data.as_ptr() as usize) % align == 0)
         });
         if all_aligned {
+            let _g = self.rmw.read();
             return self.file.write_at_raw_batch(ops);
         }
         for &(off, data) in ops {
@@ -443,6 +447,14 @@ impl AlignedIo {
         }
         Ok(())
     }
+}
+
+/// `offset + len` rounded up to the sector size, without wrapping.
+fn sector_end(offset: u64, len: usize, s: u64) -> io::Result<u64> {
+    offset
+        .checked_add(len as u64)
+        .and_then(|e| e.checked_next_multiple_of(s))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "I/O range overflows u64"))
 }
 
 #[allow(dead_code)]

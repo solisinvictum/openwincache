@@ -407,7 +407,7 @@ impl VirtualDisk {
             }
         }
         simulate(us);
-        st.last_end = off + len as u64;
+        st.last_end = off.saturating_add(len as u64);
     }
 }
 
