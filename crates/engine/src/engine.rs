@@ -637,6 +637,7 @@ impl CacheEngine {
             space_wait: (Mutex::new(()), Condvar::new()),
             bytes_flushed: AtomicU64::new(0),
             bg_batches: AtomicU64::new(0),
+            bp_admitted_over_limit: AtomicU64::new(0),
             hdd_latency_ewma_us: AtomicU64::new(0),
             flusher_rate_bps: AtomicU64::new(0),
             drain_seek_us: AtomicU64::new(crate::flusher::DRAIN_SEEK_US_INIT),
@@ -2095,17 +2096,21 @@ impl CacheEngine {
         self.write_lower_bp(offset, data, fua, true)
     }
 
-    /// Holds the caller while the write-back dirty set is over the byte limit or its estimated
-    /// HDD drain time exceeds `max_dirty_drain_secs`. While the background flusher makes
-    /// progress, only wait for it (a writer-side flush would just queue behind `flush_lock`);
-    /// once it made no progress for `BG_STALL` (stuck or erroring), flush inline until it
-    /// advances again, surfacing HDD errors. The policy is re-read every round, so a policy
-    /// change releases waiting writers.
+    /// Writer-side throttle for the write-back dirty limits (bytes or estimated HDD drain
+    /// time). It throttles, it never stalls: a writer waits for at most one batch of progress
+    /// by the background flusher ("one in, one out") and never longer than `MAX_WAIT`, then
+    /// its write is admitted even if the dirty set is still over the soft limit. Blocking
+    /// until the limit clears is not an option: the background flusher drains oldest-first,
+    /// so after a large sequential burst followed by scattered writes the estimated drain time
+    /// only falls below the limit once nearly everything is flushed, and a stall of that length
+    /// trips the virtual disk driver's request timeout (Windows then drops the disk). The
+    /// journal capacity stays the hard limit. Without an active background flusher the writer
+    /// flushes inline, bounded by the same deadline. The policy is re-read every round.
     fn dirty_backpressure(&self) -> io::Result<()> {
-        const BG_STALL: Duration = Duration::from_secs(5);
+        const MAX_WAIT: Duration = Duration::from_secs(1);
         let ctx = &self.flusher_ctx;
-        let mut watch = (Instant::now(), ctx.bg_batches.load(Ordering::Relaxed));
-        let mut inline = false;
+        let start = Instant::now();
+        let seen = ctx.bg_batches.load(Ordering::Relaxed);
         loop {
             if self.cache_mode() != CacheMode::WriteBack {
                 return Ok(());
@@ -2117,15 +2122,12 @@ impl CacheEngine {
             if !ctx.dirty_over_limit(max_dirty, drain_limit) {
                 return Ok(());
             }
-            let bg_active = !ctx.paused.load(Ordering::Relaxed) && !self.shut_down.load(Ordering::Relaxed);
-            let progress = ctx.bg_batches.load(Ordering::Relaxed);
-            if progress != watch.1 {
-                watch = (Instant::now(), progress);
-                inline = false;
-            } else if watch.0.elapsed() >= BG_STALL {
-                inline = true;
+            if start.elapsed() >= MAX_WAIT || ctx.bg_batches.load(Ordering::Relaxed) != seen {
+                ctx.bp_admitted_over_limit.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
             }
-            if bg_active && !inline {
+            let bg_active = !ctx.paused.load(Ordering::Relaxed) && !self.shut_down.load(Ordering::Relaxed);
+            if bg_active {
                 ctx.signal_urgent();
                 ctx.wait_for_space(Duration::from_millis(25));
                 continue;

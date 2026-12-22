@@ -164,3 +164,72 @@ fn drain_limit_is_clamped_to_the_maximum() {
     assert_eq!(eng.policy().1.max_dirty_drain_secs, 0, "0 = off must survive");
     eng.shutdown().unwrap();
 }
+
+/// Regression (ThinkPad 22.12.2026): a large sequential burst followed by scattered writes kept
+/// the estimated drain time over the limit until the oldest-first flusher had drained almost
+/// everything. Writers were blocked for about a minute, the virtual disk driver timed out and
+/// Windows dropped the disk. The limit must throttle writers, never stall them.
+#[test]
+fn drain_limit_never_stalls_writers_after_sequential_burst() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: HDD_MIB * MIB,
+        sector_size: 512,
+        backing: Backing::Memory,
+        seek_latency_us: 1000,
+        bandwidth_mb_s: Some(5),
+        ..Default::default()
+    })
+    .unwrap();
+    let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+        capacity_bytes: 512 * MIB,
+        backing: Backing::Memory,
+        latency_us: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let pol = |drain: u32| EnginePolicy {
+        defer_write_secs: 30,
+        max_dirty_bytes: 1024 * MIB,
+        max_dirty_drain_secs: drain,
+        ..EnginePolicy::default()
+    };
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig {
+            cache_mode: CacheMode::WriteBack,
+            fg_idle_gap: Duration::from_millis(0),
+            policy: pol(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // 48 MiB sequential burst without a drain limit: ~9.6 s of HDD work at 5 MB/s.
+    let seq = vec![0x5Au8; MIB as usize];
+    for i in 0..48u64 {
+        eng.write(i * MIB, &seq, false).unwrap();
+    }
+    assert!(eng.telemetry().dirty_bytes >= 48 * MIB, "burst was flushed before the defer window");
+    // Now a 1 s drain limit and scattered writes behind the burst.
+    eng.set_policy(pol(1));
+    let offs: Vec<u64> = (0..120u64).map(|i| 128 * MIB + i * 7 * 65536).collect();
+    let mut worst = Duration::ZERO;
+    for (i, &off) in offs.iter().enumerate() {
+        let t0 = Instant::now();
+        eng.write(off, &block_data(i), false).unwrap();
+        worst = worst.max(t0.elapsed());
+    }
+    let t = eng.telemetry();
+    eprintln!("worst write latency {worst:?}, est_drain={:.2}s dirty={}", t.est_drain_secs, t.dirty_bytes);
+    assert!(worst < Duration::from_millis(1500), "writer stalled for {worst:?}");
+    eng.shutdown().unwrap();
+    verify(&hdd, &offs);
+    use openwincache_engine::BlockDevice;
+    let mut buf = vec![0u8; MIB as usize];
+    hdd.read_at(47 * MIB, &mut buf).unwrap();
+    assert_eq!(buf, seq, "sequential burst missing on HDD after shutdown");
+}
