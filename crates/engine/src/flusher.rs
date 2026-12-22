@@ -132,7 +132,7 @@ const DRAIN_SEQ_BPS_RANGE: (u64, u64) = (5_000_000, 4_000_000_000);
 
 /// Estimated microseconds to write `bytes` spread over `runs` separate extents to the HDD.
 pub fn estimate_drain_us(bytes: u64, runs: u64, seek_us: u64, seq_bps: u64) -> u64 {
-    let transfer_us = (bytes as u128 * 1_000_000 / seq_bps.max(1) as u128) as u64;
+    let transfer_us = (bytes as u128 * 1_000_000 / seq_bps.max(DRAIN_SEQ_BPS_RANGE.0) as u128) as u64;
     runs.saturating_mul(seek_us).saturating_add(transfer_us)
 }
 
@@ -147,14 +147,24 @@ pub fn calibrate_drain_model(seek_us: u64, seq_bps: u64, runs: u64, bytes: u64, 
     let avg_run = bytes / runs;
     if avg_run >= 1024 * 1024 && bytes >= 4 * 1024 * 1024 {
         let seek_part = runs.saturating_mul(seek_us);
-        let xfer_us = io_us.saturating_sub(seek_part).max(io_us / 2).max(1);
+        // Only trust batches dominated by transfer: if the (estimated) positioning share is half
+        // of the time or more, the remainder is too uncertain to measure bandwidth.
+        if seek_part.saturating_mul(2) >= io_us {
+            return (seek_us, seq_bps);
+        }
+        let xfer_us = io_us - seek_part;
         let sample = (bytes as u128 * 1_000_000 / xfer_us as u128) as u64;
         let bps = ewma(seq_bps, sample.clamp(DRAIN_SEQ_BPS_RANGE.0, DRAIN_SEQ_BPS_RANGE.1));
         return (seek_us, bps);
     }
     if runs >= 8 && avg_run <= 256 * 1024 {
         let xfer_us = (bytes as u128 * 1_000_000 / seq_bps.max(1) as u128) as u64;
-        let sample = io_us.saturating_sub(xfer_us) / runs;
+        // Same for seeks: a batch that the current bandwidth estimate already explains (mostly)
+        // by transfer says nothing reliable about positioning; never feed a zero sample.
+        if xfer_us.saturating_mul(2) >= io_us {
+            return (seek_us, seq_bps);
+        }
+        let sample = (io_us - xfer_us) / runs;
         let seek = ewma(seek_us, sample.clamp(DRAIN_SEEK_US_RANGE.0, DRAIN_SEEK_US_RANGE.1));
         return (seek, seq_bps);
     }
@@ -188,6 +198,9 @@ pub struct FlusherContext {
     pub wake: Arc<(Mutex<()>, Condvar)>,
     pub space_wait: (Mutex<()>, Condvar),
     pub bytes_flushed: AtomicU64,
+    /// Batches flushed by the background flusher thread only: writer stall detection must not
+    /// count other writers' inline flushes as background progress.
+    pub bg_batches: AtomicU64,
     pub hdd_latency_ewma_us: AtomicU64,
     pub flusher_rate_bps: AtomicU64,
     /// Drain cost model: calibrated per-run positioning cost (µs) and sequential bandwidth (B/s).
@@ -208,6 +221,10 @@ impl FlusherContext {
     /// Estimated microseconds to drain the current dirty set to the HDD.
     pub fn est_drain_us(&self) -> u64 {
         let (bytes, runs) = self.journal.dirty_extent_stats();
+        self.est_drain_us_for(bytes, runs)
+    }
+
+    fn est_drain_us_for(&self, bytes: u64, runs: u64) -> u64 {
         estimate_drain_us(
             bytes,
             runs,
@@ -223,8 +240,8 @@ impl FlusherContext {
 
     /// True if dirty data must not grow further: byte limit or estimated drain time reached.
     pub fn dirty_over_limit(&self, max_dirty_bytes: u64, drain_limit_us: Option<u64>) -> bool {
-        self.journal.dirty_bytes() >= max_dirty_bytes
-            || drain_limit_us.is_some_and(|lim| self.est_drain_us() >= lim)
+        let (bytes, runs) = self.journal.dirty_extent_stats();
+        bytes >= max_dirty_bytes || drain_limit_us.is_some_and(|lim| self.est_drain_us_for(bytes, runs) >= lim)
     }
 
     /// Lock-free fast-path wakeup for the background flusher when new writes arrive.
@@ -305,10 +322,20 @@ impl FlusherContext {
             let fl_t = Instant::now();
             self.hdd.flush()?;
             io_us += fl_t.elapsed().as_micros() as u64;
+            // `coalesce_batch` splits long contiguous data into adjacent MAX_COALESCED_WRITE
+            // chunks: count only real discontinuities, the unit `dirty_runs` uses as well.
+            let mut seek_runs = 0u64;
+            let mut prev_end: Option<u64> = None;
+            for (off, buf) in &runs {
+                if prev_end != Some(*off) {
+                    seek_runs += 1;
+                }
+                prev_end = Some(*off + buf.as_ref().len() as u64);
+            }
             let (seek, bps) = calibrate_drain_model(
                 self.drain_seek_us.load(Ordering::Relaxed),
                 self.drain_seq_bps.load(Ordering::Relaxed),
-                runs.len() as u64,
+                seek_runs,
                 total_bytes,
                 io_us,
             );
@@ -578,6 +605,7 @@ impl TrickleFlusher {
             let t0 = Instant::now();
             match ctx.flush_one_batch(batch_bytes, !urgent) {
                 Ok(true) => {
+                    ctx.bg_batches.fetch_add(1, Ordering::Relaxed);
                     if pace_bw {
                         let bw_pct = if fill > 80.0 {
                             pol.flusher_max_bw_pct
@@ -642,6 +670,22 @@ mod tests {
         assert_eq!(estimate_drain_us(9_000_000_000, 1, 0, 100_000_000), 90_000_000);
         assert_eq!(estimate_drain_us(0, 0, 12_000, 100_000_000), 0);
         assert_eq!(estimate_drain_us(1, u64::MAX, u64::MAX, 0), u64::MAX);
+    }
+
+    #[test]
+    fn drain_calibration_skips_unreliable_samples() {
+        let (seek, bps) = (DRAIN_SEEK_US_INIT, DRAIN_SEQ_BPS_INIT);
+        // Bandwidth batch whose estimated seek share is >= half the time: unchanged (the old
+        // floor at io/2 inflated the sample up to 2x here).
+        assert_eq!(calibrate_drain_model(seek, bps, 4, 16 << 20, 30_000), (seek, bps));
+        // Seek batch fully explained by transfer at the current bandwidth: unchanged instead of
+        // a zero sample that would drag the seek cost to the floor.
+        assert_eq!(calibrate_drain_model(seek, 5_000_000, 8, 32 * 1024, 800), (seek, 5_000_000));
+        // A transfer-dominated batch still calibrates without a floor: 16 MiB, one run, 12 ms
+        // seek + ~112 ms transfer -> sample ~150 MB/s.
+        let (_, b) = calibrate_drain_model(seek, bps, 1, 16 << 20, 12_000 + 111_848);
+        let want = (bps * 3 + 150_000_000) / 4;
+        assert!(b.abs_diff(want) < 100_000, "bps {b} want ~{want}");
     }
 
     #[test]
