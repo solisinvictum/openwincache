@@ -102,8 +102,15 @@ fn drain_limit_throttles_scattered_writes() {
     );
     assert!(t.est_drain_secs <= 1.1, "est_drain {} above limit", t.est_drain_secs);
     assert!(t.dirty_runs < WRITES as u64, "limit never forced a flush");
+    // The byte limit is far above the 6 MB written here, so only the drain-time limit can have
+    // forced those flushes.
+    assert!(EnginePolicy::default().max_dirty_bytes > 16 * (WRITES as u64 * 4096));
     assert!(t.bytes_written_to_hdd > 0);
-    assert!(t.drain_seek_us < 12_000, "seek cost was not calibrated: {}", t.drain_seek_us);
+    assert!(
+        t.drain_seek_us < openwincache_engine::flusher::DRAIN_SEEK_US_INIT / 2,
+        "seek cost was not calibrated: {}",
+        t.drain_seek_us
+    );
     // Drain at shutdown must roughly match the estimate (generous bound for slow CI).
     assert!(shut < Duration::from_secs(10), "shutdown drain took {shut:?}");
     verify(&hdd, &offs);
@@ -117,6 +124,43 @@ fn drain_limit_off_keeps_scattered_writes_deferred() {
     }
     let (t, _shut, offs, hdd) = run(0);
     eprintln!("unlimited: est_drain={:.2}s runs={} dirty={}", t.est_drain_secs, t.dirty_runs, t.dirty_bytes);
-    assert!(t.est_drain_secs > 2.0, "control run should hold far more than the limited run");
+    // Nothing may be flushed early: every write is still dirty when the burst ends.
+    assert_eq!(t.dirty_bytes, WRITES as u64 * 4096, "control run flushed before the defer window");
+    // Real cost on this disk is ~1500 x 1 ms + 6 MB / 200 MB/s = 1.5 s, independent of whether
+    // the seek estimate is still the uncalibrated start value.
+    assert!(t.est_drain_secs > 1.2, "control run should exceed the 1 s limit of the limited run");
     verify(&hdd, &offs);
+}
+
+#[test]
+fn drain_limit_is_clamped_to_the_maximum() {
+    let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 16 * MIB,
+        sector_size: 512,
+        backing: Backing::Memory,
+        ..Default::default()
+    })
+    .unwrap();
+    let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+        capacity_bytes: 16 * MIB,
+        backing: Backing::Memory,
+        latency_us: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let eng = CacheEngine::new(
+        hdd,
+        ssd,
+        EngineConfig {
+            policy: EnginePolicy { max_dirty_drain_secs: u32::MAX, ..EnginePolicy::default() },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eng.policy().1.max_dirty_drain_secs, openwincache_protocol::MAX_DIRTY_DRAIN_SECS);
+    eng.set_policy(EnginePolicy { max_dirty_drain_secs: 7200, ..EnginePolicy::default() });
+    assert_eq!(eng.policy().1.max_dirty_drain_secs, openwincache_protocol::MAX_DIRTY_DRAIN_SECS);
+    eng.set_policy(EnginePolicy { max_dirty_drain_secs: 0, ..EnginePolicy::default() });
+    assert_eq!(eng.policy().1.max_dirty_drain_secs, 0, "0 = off must survive");
+    eng.shutdown().unwrap();
 }

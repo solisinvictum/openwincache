@@ -51,6 +51,9 @@ pub enum WorkloadProfile {
 
 /// Maximum configurable write-back defer-write delay (5 minutes).
 pub const MAX_DEFER_WRITE_SECS: u32 = 300;
+/// Maximum configurable drain-time limit for dirty write-back data (1 hour). Larger values are
+/// clamped; `0` still means "off".
+pub const MAX_DIRTY_DRAIN_SECS: u32 = 3600;
 /// Default defer-write delay for the `Balanced` profile (and legacy configs missing the field).
 pub const DEFAULT_DEFER_WRITE_SECS: u32 = 10;
 
@@ -87,7 +90,9 @@ pub struct EnginePolicy {
     pub defer_write_secs: u32,
     /// Writer backpressure limit on the *estimated drain time* of the dirty set (seeks x seek
     /// time + bytes / sequential bandwidth, self-calibrated from real flushes). Bounds scattered
-    /// small writes that a byte limit alone lets grow into minutes of HDD seeking. `0` = off.
+    /// small writes that a byte limit alone lets grow into minutes of HDD seeking. `0` = off,
+    /// clamped to `MAX_DIRTY_DRAIN_SECS`. Note: legacy configs without the field get the 90 s
+    /// default on upgrade, i.e. drain-time backpressure is on by default.
     #[serde(default = "default_max_dirty_drain_secs")]
     pub max_dirty_drain_secs: u32,
 }
