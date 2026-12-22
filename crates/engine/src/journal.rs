@@ -129,6 +129,37 @@ struct JState {
     overlays: BTreeMap<u64, Overlay>,
     by_block: HashMap<u64, Vec<u64>>,
     dirty_bytes: u64,
+    /// Number of maximal runs of consecutive dirty blocks (block-size granularity). Each run costs
+    /// roughly one HDD seek when the journal is drained; kept exact by `block_ref`/`block_unref`.
+    dirty_runs: u64,
+}
+
+impl JState {
+    /// Adds `seq` to the overlay list of block `b`, updating `dirty_runs` when `b` becomes dirty.
+    fn block_ref(&mut self, b: u64, seq: u64) {
+        let v = self.by_block.entry(b).or_default();
+        let was_empty = v.is_empty();
+        v.push(seq);
+        if was_empty {
+            let left = b > 0 && self.by_block.contains_key(&(b - 1));
+            let right = self.by_block.contains_key(&(b + 1));
+            // New isolated run (+1), extends one run (0) or bridges two runs into one (-1).
+            self.dirty_runs = (self.dirty_runs + 1).saturating_sub(left as u64 + right as u64);
+        }
+    }
+
+    /// Removes `seq` from block `b`, updating `dirty_runs` when `b` becomes clean.
+    fn block_unref(&mut self, b: u64, seq: u64) {
+        let Some(v) = self.by_block.get_mut(&b) else { return };
+        v.retain(|&x| x != seq);
+        if v.is_empty() {
+            self.by_block.remove(&b);
+            let left = b > 0 && self.by_block.contains_key(&(b - 1));
+            let right = self.by_block.contains_key(&(b + 1));
+            // Removing an isolated run (-1), shrinking a run (0) or splitting one into two (+1).
+            self.dirty_runs = (self.dirty_runs + left as u64 + right as u64).saturating_sub(1);
+        }
+    }
 }
 
 /// A flush batch: overlays (seq order) with their data.
@@ -180,6 +211,7 @@ impl WriteBackJournal {
                 overlays: BTreeMap::new(),
                 by_block: HashMap::new(),
                 dirty_bytes: 0,
+                dirty_runs: 0,
             }),
             append_lock: Mutex::new(()),
             has_overlays: AtomicBool::new(false),
@@ -199,6 +231,14 @@ impl WriteBackJournal {
 
     pub fn dirty_bytes(&self) -> u64 {
         self.state.read().dirty_bytes
+    }
+    /// `(dirty_bytes, dirty_runs)` under one lock: the inputs of the drain-time estimate.
+    pub fn dirty_extent_stats(&self) -> (u64, u64) {
+        let s = self.state.read();
+        (s.dirty_bytes, s.dirty_runs)
+    }
+    pub fn dirty_runs(&self) -> u64 {
+        self.state.read().dirty_runs
     }
     pub fn dirty_records(&self) -> usize {
         self.state
@@ -299,7 +339,7 @@ impl WriteBackJournal {
         let b0 = hdd_offset / self.block_size;
         let b1 = (hdd_offset + len as u64 - 1) / self.block_size;
         for b in b0..=b1 {
-            st.by_block.entry(b).or_default().push(seq);
+            st.block_ref(b, seq);
         }
         st.dirty_bytes += len as u64;
         self.has_overlays.store(true, Ordering::SeqCst);
@@ -513,12 +553,7 @@ impl WriteBackJournal {
 
             for b in old_blocks {
                 if !new_blocks.contains(&b) {
-                    if let Some(v) = s.by_block.get_mut(&b) {
-                        v.retain(|&x| x != seq);
-                        if v.is_empty() {
-                            s.by_block.remove(&b);
-                        }
-                    }
+                    s.block_unref(b, seq);
                 }
             }
         }
@@ -714,12 +749,7 @@ impl WriteBackJournal {
                     let b0 = seg.hdd_offset / self.block_size;
                     let b1 = (seg.hdd_offset + seg.len as u64 - 1) / self.block_size;
                     for b in b0..=b1 {
-                        if let Some(v) = s.by_block.get_mut(&b) {
-                            v.retain(|&x| x != seq);
-                            if v.is_empty() {
-                                s.by_block.remove(&b);
-                            }
-                        }
+                        s.block_unref(b, seq);
                     }
                 }
                 s.dirty_bytes = s.dirty_bytes.saturating_sub(live);
@@ -772,6 +802,85 @@ mod tests {
         assert!(v[1].1.iter().all(|&b| b == 2));
         assert!(j.snapshot_overlays(5000, 100).unwrap().is_empty());
         assert_eq!(j.dirty_bytes(), 700);
+    }
+
+    fn runs_bruteforce(j: &WriteBackJournal) -> u64 {
+        let s = j.state.read();
+        let mut blocks: Vec<u64> = s.by_block.iter().filter(|(_, v)| !v.is_empty()).map(|(&b, _)| b).collect();
+        blocks.sort_unstable();
+        let mut runs = 0;
+        for (i, &b) in blocks.iter().enumerate() {
+            if i == 0 || blocks[i - 1] + 1 != b {
+                runs += 1;
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn dirty_runs_tracks_merges_splits_and_reclaim() {
+        let s = store();
+        let j = WriteBackJournal::new(s.clone(), BASE, 512 * 1024, 65536, 0, 0);
+        let blk = 65536u64;
+        j.append(0, &[1u8; 4096]).unwrap();
+        j.append(2 * blk, &[2u8; 4096]).unwrap();
+        assert_eq!(j.dirty_runs(), 2);
+        j.append(blk + 512, &[3u8; 4096]).unwrap(); // bridges blocks 0 and 2
+        assert_eq!(j.dirty_runs(), 1);
+        j.append(blk, &[4u8; 4096]).unwrap(); // same block again
+        assert_eq!(j.dirty_runs(), 1);
+        j.append(10 * blk, &[5u8; 4096]).unwrap();
+        assert_eq!(j.dirty_runs(), 2);
+        assert_eq!(j.dirty_extent_stats(), (5 * 4096, 2));
+        // UNMAP everything in block 1 splits the run again.
+        j.discard_ranges(&[(blk, blk)]);
+        assert_eq!(j.dirty_runs(), 3);
+        assert_eq!(j.dirty_runs(), runs_bruteforce(&j));
+        let b = j.peek_batch(usize::MAX).unwrap().unwrap();
+        let c = j.plan_completion(&b);
+        j.complete(&b, &c);
+        assert_eq!(j.dirty_extent_stats(), (0, 0));
+    }
+
+    #[test]
+    fn dirty_runs_matches_bruteforce_under_random_ops() {
+        let s = store();
+        let j = WriteBackJournal::new(s.clone(), BASE, 768 * 1024, 4096, 0, 0);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for step in 0..3000 {
+            match rnd(10) {
+                0..=6 => {
+                    let off = rnd(64) * 4096 + rnd(4) * 512;
+                    let len = (1 + rnd(3)) as usize * 4096;
+                    match j.append(off, &vec![7u8; len]) {
+                        Ok(_) => {}
+                        Err(e) if WriteBackJournal::is_full_error(&e) => {
+                            let b = j.peek_batch(64 * 1024).unwrap().unwrap();
+                            let c = j.plan_completion(&b);
+                            j.complete(&b, &c);
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                7 | 8 => {
+                    let off = rnd(64) * 4096 + rnd(8) * 512;
+                    j.discard_ranges(&[(off, (1 + rnd(16)) * 1024)]);
+                }
+                _ => {
+                    if let Some(b) = j.peek_batch(32 * 1024).unwrap() {
+                        let c = j.plan_completion(&b);
+                        j.complete(&b, &c);
+                    }
+                }
+            }
+            assert_eq!(j.dirty_runs(), runs_bruteforce(&j), "step {step}");
+        }
     }
 
     #[test]
