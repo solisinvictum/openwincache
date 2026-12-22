@@ -226,6 +226,8 @@ const L1_FLUSH_RUN_BLOCKS: u64 = 16;
 const L1_FLUSH_BATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Longest time a write waits for write space before falling back to a lower-tier write.
 const L1_SPACE_WAIT: Duration = Duration::from_secs(1);
+/// Run length from which a sequential stream counts as a scan for L1 admission.
+const L1_SCAN_MIN_RUN: u64 = 256 * 1024;
 
 thread_local! {
     /// Per-thread buffer for merged L1-miss reads (see `Engine::read_l1_miss_run`).
@@ -311,6 +313,8 @@ pub struct CacheEngine {
     sketch: Arc<FrequencySketch>,
     read_cache: Arc<S3FifoCache>,
     seq_detect: SequentialDetector,
+    /// Stream detector of the L1 read path (scan admission), separate from the lower tiers' one.
+    l1_seq: SequentialDetector,
     journal: Arc<WriteBackJournal>,
     rules: Arc<RuleEngine>,
     flusher_ctx: Arc<FlusherContext>,
@@ -719,6 +723,7 @@ impl CacheEngine {
             sketch: Arc::new(sketch),
             read_cache,
             seq_detect: SequentialDetector::new(),
+            l1_seq: SequentialDetector::new(),
             journal,
             rules: {
                 let re = RuleEngine::new();
@@ -1121,6 +1126,9 @@ impl CacheEngine {
         let last = (end - 1) / bs;
         // Captured before any lower-tier read of this request: fences fills against clear/UNMAP.
         let epoch0 = l1.epoch();
+        // Reads of a sequential stream fill the L1 only into free or long unused slots.
+        let st = self.l1_seq.observe(offset, buf.len() as u64);
+        let scan = st.is_sequential && st.run_bytes >= L1_SCAN_MIN_RUN;
         let nblk = (last - first + 1) as usize;
         let mut hit_small = [false; 64];
         let mut hit_vec;
@@ -1169,7 +1177,7 @@ impl CacheEngine {
                     break;
                 }
             }
-            self.read_l1_miss_run(l1, epoch0, offset, end, first + s as u64, first + e as u64, buf, &hit[s..=e])?;
+            self.read_l1_miss_run(l1, epoch0, scan, offset, end, first + s as u64, first + e as u64, buf, &hit[s..=e])?;
             i = e + 1;
         }
         if hit_blocks > 0 {
@@ -1243,6 +1251,7 @@ impl CacheEngine {
         &self,
         l1: &RamCache,
         epoch0: u64,
+        scan: bool,
         offset: u64,
         end: u64,
         rb0: u64,
@@ -1260,10 +1269,10 @@ impl CacheEngine {
                 if scratch.len() < n {
                     scratch.resize(n, 0);
                 }
-                self.read_l1_miss_region(l1, epoch0, offset, end, rb0, rb1, buf, keep, &mut scratch[..n])
+                self.read_l1_miss_region(l1, epoch0, scan, offset, end, rb0, rb1, buf, keep, &mut scratch[..n])
             });
         }
-        self.read_l1_miss_region(l1, epoch0, offset, end, rb0, rb1, buf, keep, &mut [])
+        self.read_l1_miss_region(l1, epoch0, scan, offset, end, rb0, rb1, buf, keep, &mut [])
     }
 
     /// Body of [`Self::read_l1_miss_run`]. With an empty `scratch` the lower tiers are read
@@ -1274,6 +1283,7 @@ impl CacheEngine {
         &self,
         l1: &RamCache,
         epoch0: u64,
+        scan: bool,
         offset: u64,
         end: u64,
         rb0: u64,
@@ -1340,7 +1350,7 @@ impl CacheEngine {
                 continue;
             }
             let v = vers[i];
-            l1.fill(b, (bs0 - b * bs) as usize, src, epoch0, || self.version_of(b) == v);
+            l1.fill_ex(b, (bs0 - b * bs) as usize, src, epoch0, scan, || self.version_of(b) == v);
         }
         Ok(())
     }
@@ -3193,6 +3203,7 @@ impl CacheEngine {
                 free_on_written: l1.defer_enabled() && l1.free_on_written(),
                 standby_marks: l1.stats.standby_marks.load(Ordering::Relaxed),
                 merged_reads: l1.stats.merged_reads.load(Ordering::Relaxed),
+                scan_skips: l1.stats.scan_skips.load(Ordering::Relaxed),
             }),
         }
     }

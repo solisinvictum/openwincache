@@ -86,7 +86,8 @@ impl Pause {
 
 fn evict(eng: &CacheEngine, block: u64) {
     let mut buf = vec![0u8; BS as usize];
-    for b in 1000..3600u64 {
+    // Backwards: a forward pass is a scan and would not evict (L1 scan admission).
+    for b in (1000..3600u64).rev() {
         eng.read(b * BS, &mut buf).unwrap();
     }
     assert!(!eng.l1_resident(block), "block {block} was not evicted");
