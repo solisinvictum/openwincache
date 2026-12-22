@@ -514,6 +514,9 @@ pub struct RamCacheStatus {
     /// Flushed blocks marked for preferred reuse (free-on-written).
     #[serde(default)]
     pub standby_marks: u64,
+    /// L1-miss runs merged across L1-hit gaps into one lower read (scattered hit patterns).
+    #[serde(default)]
+    pub merged_reads: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

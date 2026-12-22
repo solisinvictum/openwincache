@@ -856,3 +856,37 @@ mod interleave {
         eng.shutdown().unwrap();
     }
 }
+
+/// Merged lower reads over a scattered L1 hit pattern must keep deferred sectors: a dirty sector
+/// in a missed block is patched over the lower data, and a block with dirty sectors is never
+/// re-read from the lower tiers as part of a merge.
+#[test]
+fn scattered_l1_hits_with_deferred_sectors() {
+    if skip() {
+        return;
+    }
+    for mode in [CacheMode::WriteThrough, CacheMode::WriteBack] {
+        let (hdd, ssd) = devs(32, 16, true);
+        let eng = open(&hdd, &ssd, cfg(mode, true, 25));
+        let base = 4 * MIB;
+        let mut want = pattern(9, MIB as usize);
+        hdd.write_at(base, &want).unwrap();
+        for i in (0..16u64).step_by(2) {
+            read_all(&eng, base + i * BS, BS as usize);
+        }
+        assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+        // Deferred sectors: one in a missed block, one in a resident block, one spanning both.
+        for (at, seed) in [(3 * BS + 8192, 21u64), (4 * BS, 22), (7 * BS - 4096, 23)] {
+            let p = pattern(seed, if seed == 23 { 8192 } else { 4096 });
+            eng.write(base + at, &p, false).unwrap();
+            want[at as usize..at as usize + p.len()].copy_from_slice(&p);
+        }
+        assert!(read_all(&eng, base, MIB as usize) == want, "{mode:?}: first read");
+        assert!(eng.telemetry().ram.merged_reads >= 1, "{mode:?}: no merged read");
+        assert!(read_all(&eng, base + 512, MIB as usize - 1024) == want[512..MIB as usize - 512], "{mode:?}: second read");
+        eng.shutdown().unwrap();
+        let mut on_hdd = vec![0u8; MIB as usize];
+        hdd.read_at(base, &mut on_hdd).unwrap();
+        assert!(on_hdd == want, "{mode:?}: drained data differs");
+    }
+}

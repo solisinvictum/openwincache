@@ -446,6 +446,8 @@ pub struct RamCacheStats {
     pub discarded_bytes: AtomicU64,
     /// Flushed slots marked for preferred reuse (free-on-written).
     pub standby_marks: AtomicU64,
+    /// See `RamCacheStatus::merged_reads`.
+    pub merged_reads: AtomicU64,
 }
 
 /// Dirty sectors of one block captured for a flush ([`RamCache::flush_snapshot`]).

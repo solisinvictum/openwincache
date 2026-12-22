@@ -391,3 +391,37 @@ fn bench_l1_concurrent_4k_reads() {
         eng.shutdown().unwrap();
     }
 }
+
+/// A large read over a scattered L1 hit pattern (every other block resident, all hits also in the
+/// L2) is served by one merged lower read: the result must still be exact, and the missed blocks
+/// must end up in the L1 afterwards.
+#[test]
+fn scattered_l1_hits_merge_into_one_lower_read() {
+    let (hdd, _ssd, eng) = mk(256, 64, 64, CacheMode::WriteThrough);
+    let bs = 65536u64;
+    let base = 32 * MIB;
+    let mut data = vec![0u8; MIB as usize];
+    fill_pattern(&mut data, 77);
+    hdd.write_at(base, &data).unwrap();
+    let mut blk = vec![0u8; bs as usize];
+    for i in (0..16u64).step_by(2) {
+        eng.read(base + i * bs, &mut blk).unwrap();
+    }
+    assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+    for i in 0..16u64 {
+        assert_eq!(eng.l1_valid_mask((base + i * bs) / bs) != 0, i % 2 == 0, "setup: block {i}");
+    }
+    // Unaligned request: partial first and last block.
+    let (off, len) = (base + 1000, MIB as usize - 3000);
+    let mut buf = vec![0u8; len];
+    eng.read(off, &mut buf).unwrap();
+    assert!(buf == data[1000..1000 + len], "merged read returned wrong data");
+    assert_eq!(eng.telemetry().ram.merged_reads, 1, "scattered hits were not merged");
+    let mut full = vec![0u8; MIB as usize];
+    eng.read(base, &mut full).unwrap();
+    assert!(full == data, "second read returned wrong data");
+    for i in 1..15u64 {
+        assert_ne!(eng.l1_valid_mask((base + i * bs) / bs), 0, "block {i} not filled into the L1");
+    }
+    eng.shutdown().unwrap();
+}
