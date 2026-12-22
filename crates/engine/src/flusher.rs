@@ -181,6 +181,138 @@ pub fn calibrate_drain_model(seek_us: u64, seq_bps: u64, runs: u64, bytes: u64, 
     (seek_us, seq_bps)
 }
 
+/// Number of seek-distance classes of the drain model. The positioning cost of one run depends
+/// strongly on how far the head travels from the previous run: an LBA-sorted batch over a dense
+/// 1 GiB region costs well under 1 ms per run, the same batch size spread over 32 GiB several ms.
+/// One shared value learned on one density badly mispredicts the other.
+pub const DRAIN_GAP_BUCKETS: usize = 10;
+/// Batch size of the shutdown drain (`flush_all`): the drain-time estimate models exactly it.
+pub const DRAIN_EST_BATCH_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound of journal segments sampled per estimate refresh (bounds the journal lock time).
+const DRAIN_SAMPLE_SEGMENTS: usize = 16 * 1024;
+/// Minimum interval between two estimate refreshes on the write path.
+const DRAIN_REFRESH_NS: u64 = 500_000_000;
+
+pub type GapHist = [u64; DRAIN_GAP_BUCKETS];
+
+/// Seek-distance class of a head movement of `gap` bytes: 0 below 16 KiB, then one class per
+/// factor 4 (16 KiB, 64 KiB, ..., 256 MiB), the last class holds everything from 1 GiB on.
+pub fn gap_bucket(gap: u64) -> usize {
+    if gap < 16 * 1024 {
+        return 0;
+    }
+    let log2 = 63 - gap.leading_zeros() as usize;
+    ((log2 - 14) / 2 + 1).min(DRAIN_GAP_BUCKETS - 1)
+}
+
+/// Histogram of seek distances of one LBA-sorted batch of `(start, end)` extents (sorted by start,
+/// may overlap or touch). Touching or overlapping extents form one run, every further run counts
+/// its distance from the end of the previous one; the first run counts its distance from `head`
+/// (the end of the previous batch), or the largest class when the head position is unknown.
+/// Returns the histogram and the end of the last run (the new head position).
+pub fn gap_histogram(sorted: &[(u64, u64)], head: Option<u64>) -> (GapHist, Option<u64>) {
+    let mut hist = [0u64; DRAIN_GAP_BUCKETS];
+    let mut prev_end: Option<u64> = None;
+    for &(start, end) in sorted {
+        match prev_end {
+            Some(pe) if start <= pe => {
+                prev_end = Some(pe.max(end));
+                continue;
+            }
+            Some(pe) => hist[gap_bucket(start - pe)] += 1,
+            None => match head {
+                Some(h) => hist[gap_bucket(start.abs_diff(h))] += 1,
+                None => hist[DRAIN_GAP_BUCKETS - 1] += 1,
+            },
+        }
+        prev_end = Some(end);
+    }
+    (hist, prev_end.or(head))
+}
+
+/// Per-class run costs used for prediction from the learned ones (0 = not learned yet): an
+/// unlearned class takes the nearest learned longer distance (or the conservative initial value),
+/// and the costs never decrease with distance, so the model never assumes far seeks are cheaper.
+pub fn effective_gap_costs(learned: &GapHist) -> GapHist {
+    let mut eff = [DRAIN_SEEK_US_INIT; DRAIN_GAP_BUCKETS];
+    let mut above = DRAIN_SEEK_US_INIT;
+    for b in (0..DRAIN_GAP_BUCKETS).rev() {
+        if learned[b] != 0 {
+            above = learned[b];
+        }
+        eff[b] = if learned[b] != 0 { learned[b] } else { above };
+    }
+    for b in 1..DRAIN_GAP_BUCKETS {
+        eff[b] = eff[b].max(eff[b - 1]);
+    }
+    eff
+}
+
+/// Predicted positioning time (µs) of the runs in `hist` with the per-class costs `eff`.
+pub fn predicted_seek_us(hist: &GapHist, eff: &GapHist) -> u64 {
+    hist.iter().zip(eff).fold(0u64, |acc, (&n, &c)| acc.saturating_add(n.saturating_mul(c)))
+}
+
+/// Restores persisted per-class costs: values outside the calibration range count as not learned.
+pub fn restore_gap_costs(stored: &GapHist) -> GapHist {
+    let mut out = [0u64; DRAIN_GAP_BUCKETS];
+    for (o, &v) in out.iter_mut().zip(stored) {
+        if v >= DRAIN_SEEK_US_RANGE.0 && v <= DRAIN_SEEK_US_RANGE.1 {
+            *o = v;
+        }
+    }
+    out
+}
+
+/// Folds one measured small-run batch (seek histogram `hist`, `bytes`, `io_us`) into the per-class
+/// costs. The positioning time (measured time minus transfer at `seq_bps`) is split over the
+/// classes in proportion to their predicted share; a class becomes "learned" once it carried at
+/// least a quarter of a batch, so a class seen only in passing keeps following its neighbours.
+/// Uses the same reliability rules as `calibrate_drain_model` (small runs, not transfer bound).
+pub fn calibrate_gap_costs(learned: &mut GapHist, hist: &GapHist, seq_bps: u64, bytes: u64, io_us: u64) {
+    let runs: u64 = hist.iter().sum();
+    if runs < 8 || bytes == 0 || io_us == 0 || bytes / runs > 256 * 1024 {
+        return;
+    }
+    let xfer_us = (bytes as u128 * 1_000_000 / seq_bps.max(1) as u128) as u64;
+    if xfer_us.saturating_mul(2) >= io_us {
+        return;
+    }
+    let eff = effective_gap_costs(learned);
+    let predicted = predicted_seek_us(hist, &eff);
+    if predicted == 0 {
+        return;
+    }
+    let ratio = (io_us - xfer_us) as f64 / predicted as f64;
+    for b in 0..DRAIN_GAP_BUCKETS {
+        if hist[b] == 0 {
+            continue;
+        }
+        let share = (hist[b] as f64 * eff[b] as f64) / predicted as f64;
+        let sample = (eff[b] as f64 * ratio).clamp(DRAIN_SEEK_US_RANGE.0 as f64, DRAIN_SEEK_US_RANGE.1 as f64);
+        let next = eff[b] as f64 + (sample - eff[b] as f64) * share / 4.0;
+        if learned[b] != 0 || share >= 0.25 {
+            learned[b] = (next.round() as u64).clamp(DRAIN_SEEK_US_RANGE.0, DRAIN_SEEK_US_RANGE.1);
+        }
+    }
+}
+
+/// Sorts each sampled batch by LBA and returns the summed seek histogram over all of them, with
+/// the head moving on from batch to batch like in the real drain.
+pub fn sampled_gap_histogram(batches: &mut [Vec<(u64, u64)>], head: Option<u64>) -> GapHist {
+    let mut total = [0u64; DRAIN_GAP_BUCKETS];
+    let mut head = head;
+    for batch in batches.iter_mut() {
+        batch.sort_unstable();
+        let (h, end) = gap_histogram(batch, head);
+        for (t, n) in total.iter_mut().zip(h) {
+            *t += n;
+        }
+        head = end;
+    }
+    total
+}
+
 fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -215,9 +347,16 @@ pub struct FlusherContext {
     pub bp_admitted_over_limit: AtomicU64,
     pub hdd_latency_ewma_us: AtomicU64,
     pub flusher_rate_bps: AtomicU64,
-    /// Drain cost model: calibrated per-run positioning cost (µs) and sequential bandwidth (B/s).
+    /// Drain cost model: effective per-run positioning cost (µs) predicted for the current dirty
+    /// set (refreshed from `drain_gap_costs` and a sample of the journal) and sequential bandwidth.
     pub drain_seek_us: AtomicU64,
     pub drain_seq_bps: AtomicU64,
+    /// Learned per-run cost per seek-distance class (µs, 0 = not learned), see `gap_bucket`.
+    pub drain_gap_costs: [AtomicU64; DRAIN_GAP_BUCKETS],
+    /// HDD byte offset where the last flushed batch ended (`u64::MAX` = unknown).
+    pub drain_head: AtomicU64,
+    /// Time of the last estimate refresh (unix ns).
+    pub drain_refresh_ns: AtomicU64,
     pub flush_lock: Mutex<()>,
     pub version_bump: Box<dyn Fn(u64) + Send + Sync>,
     pub promote_after_flush: Box<dyn Fn(u64) + Send + Sync>,
@@ -230,8 +369,62 @@ impl FlusherContext {
         self.hdd_latency_ewma_us.store(next, Ordering::Relaxed);
     }
 
+    /// Snapshot of the learned per-class run costs.
+    pub fn learned_gap_costs(&self) -> GapHist {
+        std::array::from_fn(|b| self.drain_gap_costs[b].load(Ordering::Relaxed))
+    }
+
+    /// Re-predicts the effective per-run cost of the current dirty set: samples the oldest dirty
+    /// extents in the batches the shutdown drain would form, sorts them like the flusher does and
+    /// prices their seek distances with the learned per-class costs. Rate limited unless `force`.
+    pub fn refresh_drain_cost(&self, force: bool) {
+        let now = now_unix_ns();
+        let last = self.drain_refresh_ns.load(Ordering::Relaxed);
+        if !force {
+            if now.saturating_sub(last) < DRAIN_REFRESH_NS {
+                return;
+            }
+            if self
+                .drain_refresh_ns
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            self.drain_refresh_ns.store(now, Ordering::Relaxed);
+        }
+        let mut batches = self.journal.sample_drain_extents(DRAIN_EST_BATCH_BYTES, DRAIN_SAMPLE_SEGMENTS);
+        let head = match self.drain_head.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            h => Some(h),
+        };
+        let hist = sampled_gap_histogram(&mut batches, head);
+        // `dirty_runs` counts runs of whole blocks: price the sample per block run as well, so
+        // several small writes inside one block are carried by the per-run cost.
+        let bs = self.block_size.max(1);
+        let mut block_runs = 0u64;
+        for batch in &batches {
+            let mut prev_last: Option<u64> = None;
+            for &(start, end) in batch {
+                let (first, last) = (start / bs, end.saturating_sub(1) / bs);
+                if prev_last.is_none_or(|p| first > p + 1) {
+                    block_runs += 1;
+                }
+                prev_last = Some(prev_last.map_or(last, |p| p.max(last)));
+            }
+        }
+        if block_runs == 0 {
+            return;
+        }
+        let eff = effective_gap_costs(&self.learned_gap_costs());
+        let per_run = predicted_seek_us(&hist, &eff).div_ceil(block_runs);
+        self.drain_seek_us.store(per_run.max(1), Ordering::Relaxed);
+    }
+
     /// Estimated microseconds to drain the current dirty set to the HDD.
     pub fn est_drain_us(&self) -> u64 {
+        self.refresh_drain_cost(false);
         let (bytes, runs) = self.journal.dirty_extent_stats();
         self.est_drain_us_for(bytes, runs)
     }
@@ -252,6 +445,9 @@ impl FlusherContext {
 
     /// True if dirty data must not grow further: byte limit or estimated drain time reached.
     pub fn dirty_over_limit(&self, max_dirty_bytes: u64, drain_limit_us: Option<u64>) -> bool {
+        if drain_limit_us.is_some() {
+            self.refresh_drain_cost(false);
+        }
         let (bytes, runs) = self.journal.dirty_extent_stats();
         bytes >= max_dirty_bytes || drain_limit_us.is_some_and(|lim| self.est_drain_us_for(bytes, runs) >= lim)
     }
@@ -335,23 +531,35 @@ impl FlusherContext {
             self.hdd.flush()?;
             io_us += fl_t.elapsed().as_micros() as u64;
             // `coalesce_batch` splits long contiguous data into adjacent MAX_COALESCED_WRITE
-            // chunks: count only real discontinuities, the unit `dirty_runs` uses as well.
-            let mut seek_runs = 0u64;
-            let mut prev_end: Option<u64> = None;
-            for (off, buf) in &runs {
-                if prev_end != Some(*off) {
-                    seek_runs += 1;
-                }
-                prev_end = Some(*off + buf.as_ref().len() as u64);
+            // chunks: `gap_histogram` merges touching extents, so only real discontinuities
+            // count, each in the class of the distance the head travelled to reach it.
+            let extents: Vec<(u64, u64)> =
+                runs.iter().map(|(off, buf)| (*off, *off + buf.as_ref().len() as u64)).collect();
+            let head = match self.drain_head.load(Ordering::Relaxed) {
+                u64::MAX => None,
+                h => Some(h),
+            };
+            let (hist, end) = gap_histogram(&extents, head);
+            if let Some(e) = end {
+                self.drain_head.store(e, Ordering::Relaxed);
             }
-            let (seek, bps) = calibrate_drain_model(
-                self.drain_seek_us.load(Ordering::Relaxed),
-                self.drain_seq_bps.load(Ordering::Relaxed),
+            let seek_runs: u64 = hist.iter().sum();
+            let bps_now = self.drain_seq_bps.load(Ordering::Relaxed);
+            let mut learned = self.learned_gap_costs();
+            // Bandwidth: large-run batches, with the positioning share priced per distance class.
+            let predicted = predicted_seek_us(&hist, &effective_gap_costs(&learned));
+            let (_, bps) = calibrate_drain_model(
+                predicted / seek_runs.max(1),
+                bps_now,
                 seek_runs,
                 total_bytes,
                 io_us,
             );
-            self.drain_seek_us.store(seek, Ordering::Relaxed);
+            // Positioning: small-run batches, per distance class.
+            calibrate_gap_costs(&mut learned, &hist, bps_now, total_bytes, io_us);
+            for (slot, v) in self.drain_gap_costs.iter().zip(learned) {
+                slot.store(v, Ordering::Relaxed);
+            }
             self.drain_seq_bps.store(bps, Ordering::Relaxed);
             self.bytes_flushed.fetch_add(total_bytes, Ordering::Relaxed);
             let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
@@ -383,9 +591,12 @@ impl FlusherContext {
             // Persist the drain calibration so a restart does not fall back to the initial values.
             sb.drain_seek_us = self.drain_seek_us.load(Ordering::Relaxed);
             sb.drain_seq_bps = self.drain_seq_bps.load(Ordering::Relaxed);
+            sb.drain_gap_costs = self.learned_gap_costs();
             self.sb_mgr.write(&mut sb)?;
         }
         let raw_hits = self.journal.complete(&batch, &comp);
+        // The model (and the dirty set) changed: re-predict the per-run cost right away.
+        self.refresh_drain_cost(true);
         if !self.journal.has_dirty() || self.journal.fill_pct() < 50.0 {
             self.urgent.store(false, Ordering::Relaxed);
         }
@@ -734,6 +945,90 @@ mod tests {
         assert_eq!(calibrate_drain_model(seek, bps, 0, 0, 0), (seek, bps));
         let (s2, _) = calibrate_drain_model(seek, bps, 100, 409_600, u64::MAX / 2);
         assert!(s2 <= 100_000);
+    }
+
+    #[test]
+    fn gap_buckets_and_histogram() {
+        assert_eq!(gap_bucket(0), 0);
+        assert_eq!(gap_bucket(16 * 1024 - 1), 0);
+        assert_eq!(gap_bucket(16 * 1024), 1);
+        assert_eq!(gap_bucket(64 * 1024), 2);
+        assert_eq!(gap_bucket(128 * 1024), 2);
+        assert_eq!(gap_bucket(4 << 20), 5);
+        assert_eq!(gap_bucket(1 << 30), 9);
+        assert_eq!(gap_bucket(u64::MAX), 9);
+        // Touching and overlapping extents are one run; head distance prices the first run.
+        let ext = [(0, 4096), (4096, 8192), (6000, 9000), (1 << 20, (1 << 20) + 4096)];
+        let (h, end) = gap_histogram(&ext, Some(0));
+        assert_eq!(h[0], 1, "first run at the head");
+        assert_eq!(h[gap_bucket((1 << 20) - 9000)], 1);
+        assert_eq!(h.iter().sum::<u64>(), 2);
+        assert_eq!(end, Some((1 << 20) + 4096));
+        let (h, _) = gap_histogram(&ext, None);
+        assert_eq!(h[DRAIN_GAP_BUCKETS - 1], 1, "unknown head = farthest class");
+        assert_eq!(gap_histogram(&[], Some(7)), ([0; DRAIN_GAP_BUCKETS], Some(7)));
+    }
+
+    #[test]
+    fn effective_costs_fill_upwards_and_never_decrease() {
+        assert_eq!(effective_gap_costs(&[0; DRAIN_GAP_BUCKETS]), [DRAIN_SEEK_US_INIT; DRAIN_GAP_BUCKETS]);
+        let mut l = [0; DRAIN_GAP_BUCKETS];
+        l[2] = 800;
+        l[3] = 600; // noise below a shorter class is lifted
+        l[5] = 3_500;
+        let e = effective_gap_costs(&l);
+        assert_eq!(&e[..6], &[800, 800, 800, 800, 3_500, 3_500]);
+        assert_eq!(e[9], DRAIN_SEEK_US_INIT, "unlearned far classes stay conservative");
+        assert_eq!(restore_gap_costs(&[0, 50, 800, u64::MAX, 0, 0, 0, 0, 0, 0])[..4], [0, 0, 800, 0]);
+    }
+
+    /// Regression (ThinkPad 22.12.2026): a dense workload taught the single shared seek cost
+    /// ~0.8 ms; a following sparse burst over 32 GiB really cost ~3.5 ms per run, so the stop took
+    /// twice the estimate. Per-class costs learn both regimes and price each one correctly.
+    #[test]
+    fn per_class_costs_separate_dense_and_sparse_regimes() {
+        let bps = 150_000_000u64;
+        let batch = |gap: u64, n: u64| {
+            let mut h = [0u64; DRAIN_GAP_BUCKETS];
+            h[gap_bucket(gap)] = n;
+            h
+        };
+        let mut learned = [0u64; DRAIN_GAP_BUCKETS];
+        let (runs, bytes) = (8192u64, 8192 * 4096u64);
+        let xfer = bytes * 1_000_000 / bps;
+        // Dense: 1 GiB region, 32 MiB batches -> ~128 KiB gaps at 800 µs.
+        let dense = batch(128 << 10, runs);
+        for _ in 0..30 {
+            calibrate_gap_costs(&mut learned, &dense, bps, bytes, runs * 800 + xfer);
+        }
+        let eff = effective_gap_costs(&learned);
+        assert!((750..=850).contains(&eff[gap_bucket(128 << 10)]), "dense {}", eff[2]);
+        // The sparse class is still unlearned: conservative, not the dense value.
+        let sparse = batch(4 << 20, runs);
+        assert_eq!(predicted_seek_us(&sparse, &eff) / runs, DRAIN_SEEK_US_INIT);
+        for _ in 0..30 {
+            calibrate_gap_costs(&mut learned, &sparse, bps, bytes, runs * 3_500 + xfer);
+        }
+        let eff = effective_gap_costs(&learned);
+        let per_sparse = predicted_seek_us(&sparse, &eff) / runs;
+        let per_dense = predicted_seek_us(&dense, &eff) / runs;
+        assert!((3_300..=3_700).contains(&per_sparse), "sparse {per_sparse}");
+        assert!((750..=850).contains(&per_dense), "dense must keep its own cost: {per_dense}");
+        // Transfer-bound and large-run batches never move the costs.
+        let before = learned;
+        calibrate_gap_costs(&mut learned, &dense, bps, bytes, xfer);
+        calibrate_gap_costs(&mut learned, &batch(4 << 20, 4), bps, 16 << 20, 1_000_000);
+        assert_eq!(learned, before);
+    }
+
+    #[test]
+    fn sampled_histogram_sorts_batches_and_carries_the_head() {
+        let mut batches = vec![vec![(8 << 20, (8 << 20) + 4096), (0, 4096)], vec![(4096, 8192)]];
+        let h = sampled_gap_histogram(&mut batches, Some(0));
+        // batch 1 sorted: 0 (at head), 8 MiB (gap ~8 MiB); batch 2: back to 4 KiB (gap ~8 MiB).
+        assert_eq!(h[0], 1);
+        assert_eq!(h[gap_bucket(8 << 20)], 2);
+        assert_eq!(batches[0][0].0, 0, "sorted in place");
     }
 
     #[test]

@@ -144,7 +144,12 @@ pub struct Superblock {
     pub drain_seek_us: u64,
     /// Calibrated sequential HDD write bandwidth of the drain model in B/s (0 = not calibrated).
     pub drain_seq_bps: u64,
+    /// Learned per-run HDD cost per seek-distance class in µs (0 = not learned), offset 216..296.
+    pub drain_gap_costs: [u64; crate::flusher::DRAIN_GAP_BUCKETS],
 }
+
+/// Byte offset of `drain_gap_costs` (zero padding in superblocks written before it existed).
+const DRAIN_GAP_COSTS_OFFSET: usize = 216;
 
 fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -224,6 +229,7 @@ impl Superblock {
             region_map: None,
             drain_seek_us: 0,
             drain_seq_bps: 0,
+            drain_gap_costs: [0; crate::flusher::DRAIN_GAP_BUCKETS],
         })
     }
 
@@ -264,6 +270,10 @@ impl Superblock {
         for (i, f) in fields.iter().enumerate() {
             let o = 32 + i * 8;
             b[o..o + 8].copy_from_slice(&f.to_le_bytes());
+        }
+        for (i, c) in self.drain_gap_costs.iter().enumerate() {
+            let o = DRAIN_GAP_COSTS_OFFSET + i * 8;
+            b[o..o + 8].copy_from_slice(&c.to_le_bytes());
         }
         if let Some(map) = &self.region_map {
             map.encode_into(&mut b);
@@ -316,6 +326,7 @@ impl Superblock {
             region_map: if is_v2 { RegionMap::decode(b) } else { None },
             drain_seek_us: if is_v2 { u64_at(200) } else { 0 },
             drain_seq_bps: if is_v2 { u64_at(208) } else { 0 },
+            drain_gap_costs: std::array::from_fn(|i| if is_v2 { u64_at(DRAIN_GAP_COSTS_OFFSET + i * 8) } else { 0 }),
         };
         Some(sb)
     }
@@ -414,7 +425,10 @@ mod tests {
         sb.index_flags = IDX_FLAG_VALID | IDX_FLAG_CRASH_SAFE;
         sb.drain_seek_us = 2_700;
         sb.drain_seq_bps = 200_000_000;
+        sb.drain_gap_costs = [0, 0, 800, 0, 1_500, 3_400, 0, 0, 0, 12_000];
         let enc = sb.encode();
+        // The per-class costs sit right after the bandwidth, inside the CRC-covered area.
+        assert_eq!(u64::from_le_bytes(enc[216 + 2 * 8..216 + 3 * 8].try_into().unwrap()), 800);
         let dec = Superblock::decode(&enc).expect("v2 decode");
         assert_eq!(dec, sb);
     }
@@ -427,6 +441,7 @@ mod tests {
         sb.drain_seq_bps = 0;
         let dec = Superblock::decode(&sb.encode()).unwrap();
         assert_eq!((dec.drain_seek_us, dec.drain_seq_bps), (0, 0));
+        assert_eq!(dec.drain_gap_costs, [0; crate::flusher::DRAIN_GAP_BUCKETS]);
     }
 
     #[test]
