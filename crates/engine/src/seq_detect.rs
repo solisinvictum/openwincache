@@ -36,6 +36,12 @@ impl SequentialDetector {
         SequentialDetector { inner: Mutex::new((Vec::with_capacity(MAX_STREAMS), 0)) }
     }
 
+    /// Forgets all tracked streams.
+    pub fn reset(&self) {
+        let mut g = self.inner.lock();
+        g.0.clear();
+    }
+
     pub fn observe(&self, offset: u64, len: u64) -> StreamInfo {
         let mut g = self.inner.lock();
         g.1 += 1;
