@@ -175,13 +175,14 @@ pub enum DownloadStage {
 }
 
 /// Downloads the installer for `update` into `%LOCALAPPDATA%\OpenWinCache\updates`, verifies its
-/// SHA-256 against `SHA256SUMS.txt` when published alongside the release, and returns the verified
-/// installer path. Reuses an already-downloaded file if its SHA-256 already matches.
+/// SHA-256 against the release's `SHA256SUMS.txt` (required: no digest, no install), and returns
+/// the verified installer path with its digest (checked again right before launch). Reuses an
+/// already-downloaded file if its SHA-256 already matches.
 pub fn download_and_verify_update(
     update: &AvailableUpdate,
     cancel: &AtomicBool,
     mut on_stage: impl FnMut(DownloadStage),
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     let asset = update.installer.as_ref().ok_or_else(|| {
         t("This release does not include a Windows Setup installer asset. Open GitHub to download manually.")
             .to_string()
@@ -192,7 +193,7 @@ pub fn download_and_verify_update(
         .name
         .rsplit(['/', '\\'])
         .next()
-        .filter(|s| !s.is_empty() && !s.contains(".."))
+        .filter(|s| is_safe_installer_name(s))
         .ok_or_else(|| t("Invalid installer filename in release.").to_string())?;
 
     let dir = updates_download_dir();
@@ -200,32 +201,25 @@ pub fn download_and_verify_update(
         .map_err(|e| tf("Could not create updates directory: {error}", &[("error", &e.to_string())]))?;
     cleanup_old_installers(&dir, Some(safe_name));
 
-    // Fetch expected SHA-256 from SHA256SUMS.txt if present
-    let expected_sha256 = if let Some(ref sums_url) = update.checksums_url {
-        match http_get_bytes(sums_url, &user_agent(), None, false) {
-            Ok(FetchResult::Ok { body, .. }) => {
-                let text = String::from_utf8_lossy(&body);
-                parse_sha256sums(&text, safe_name)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
+    // The expected SHA-256 from the release's SHA256SUMS.txt (published by the release workflow).
+    // Fail closed: without a digest the installer is never downloaded and launched elevated.
+    let no_sums = || t("Could not verify the installer: the release checksum file (SHA256SUMS.txt) is missing or unreadable. Open GitHub to download manually.").to_string();
+    let sums_url = update.checksums_url.as_ref().ok_or_else(no_sums)?;
+    let expected_sha256 = match http_get_bytes(sums_url, &user_agent(), None, false) {
+        Ok(FetchResult::Ok { body, .. }) => parse_sha256sums(&String::from_utf8_lossy(&body), safe_name),
+        _ => None,
+    }
+    .ok_or_else(no_sums)?;
 
     let final_path = dir.join(safe_name);
 
     // Reuse an existing downloaded installer if it already matches the expected checksum
     if final_path.is_file() {
-        if let Some(ref expected) = expected_sha256 {
-            on_stage(DownloadStage::Verifying);
-            if let Ok(actual) = sha256::sha256_file_hex(&final_path) {
-                if actual == *expected {
-                    return Ok(final_path);
-                }
-            }
-            let _ = std::fs::remove_file(&final_path);
+        on_stage(DownloadStage::Verifying);
+        if sha256::sha256_file_hex(&final_path).is_ok_and(|actual| actual == expected_sha256) {
+            return Ok((final_path, expected_sha256));
         }
+        let _ = std::fs::remove_file(&final_path);
     }
 
     let part_path = dir.join(format!("{safe_name}.part"));
@@ -245,15 +239,13 @@ pub fn download_and_verify_update(
         return Err(t("Downloaded installer was empty.").into());
     }
 
-    if let Some(ref expected) = expected_sha256 {
-        on_stage(DownloadStage::Verifying);
-        if outcome.sha256_hex != *expected {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(
-                t("Installer checksum verification failed (SHA-256 mismatch). The file was deleted for safety. Try downloading again.")
-                    .into(),
-            );
-        }
+    on_stage(DownloadStage::Verifying);
+    if outcome.sha256_hex != expected_sha256 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(
+            t("Installer checksum verification failed (SHA-256 mismatch). The file was deleted for safety. Try downloading again.")
+                .into(),
+        );
     }
 
     if final_path.exists() {
@@ -262,7 +254,26 @@ pub fn download_and_verify_update(
     std::fs::rename(&part_path, &final_path)
         .map_err(|e| tf("Could not finalize downloaded installer: {error}", &[("error", &e.to_string())]))?;
 
-    Ok(final_path)
+    Ok((final_path, expected_sha256))
+}
+
+/// A plain Windows file name for the downloaded installer: no path parts or traversal, no
+/// characters Windows reserves (`:` would create an alternate data stream), no control
+/// characters, no trailing dot or space, no device name, at most 200 characters (room for
+/// the `.part` suffix), and an `.exe` extension.
+fn is_safe_installer_name(name: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    !name.is_empty()
+        && name.chars().count() <= 200
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        && !name.ends_with(['.', ' '])
+        && !RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+        && name.to_ascii_lowercase().ends_with(".exe")
 }
 
 /// Formats a byte count cleanly for installer download progress (`4.2 MB` / `820 KB`).
