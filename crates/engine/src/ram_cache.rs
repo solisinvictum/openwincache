@@ -49,7 +49,7 @@
 
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Granularity of the validity and dirty masks.
@@ -60,6 +60,13 @@ pub const GATE_COUNT: usize = 4096;
 pub const MIN_RAM_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const SMALL_QUEUE_PCT: usize = 10;
 const MAX_FREQ: u8 = 3;
+/// A fill from a sequential stream (scan) may only evict a clean slot that was not used for at
+/// least this long; otherwise the fill is skipped. A cyclic scan over a set larger than the L1
+/// then keeps a stable part of the set resident instead of evicting every block just before its
+/// next use, and a one-off large copy cannot flush the recently used working set.
+const SCAN_EVICT_AGE_SECS: u32 = 30;
+/// Queue fronts inspected per scan fill before it is skipped.
+const SCAN_EVICT_PROBES: usize = 4;
 const TARGET_SLOTS_PER_SHARD: usize = 512;
 const MAX_SHARDS: usize = 256;
 
@@ -84,6 +91,8 @@ struct Slot {
     dirty_since: u64,
     queue: Queue,
     freq: AtomicU8,
+    /// Last hit or fill (seconds since the cache was created), for scan admission.
+    last_use: AtomicU32,
 }
 
 /// Backing memory of one shard.
@@ -218,6 +227,7 @@ impl Shard {
                 dirty_since: 0,
                 queue: Queue::Free,
                 freq: AtomicU8::new(0),
+                last_use: AtomicU32::new(0),
             })
             .collect();
         Shard {
@@ -367,10 +377,47 @@ impl Shard {
         None
     }
 
+    /// Slot for a scan fill: a free or standby slot, else a clean queue front unused for at least
+    /// `SCAN_EVICT_AGE_SECS` (fronts that are too young or dirty rotate to the back). `None`
+    /// skips the fill.
+    fn alloc_slot_scan(&mut self, now_s: u32) -> Option<(u32, bool)> {
+        if let Some(s) = self.free.pop() {
+            return Some((s, false));
+        }
+        if let Some(s) = self.take_standby() {
+            return Some((s, true));
+        }
+        for _ in 0..SCAN_EVICT_PROBES {
+            let from_small = !self.small.is_empty() && (self.small.len() >= self.small_target || self.main.is_empty());
+            let q = if from_small { &mut self.small } else { &mut self.main };
+            let s = q.pop_front()?;
+            let sl = &self.slots[s as usize];
+            let age = now_s.wrapping_sub(sl.last_use.load(Ordering::Relaxed));
+            if sl.dirty != 0 || age < SCAN_EVICT_AGE_SECS {
+                q.push_back(s);
+                continue;
+            }
+            self.evict_slot(s, false);
+            return Some((s, true));
+        }
+        None
+    }
+
     /// Creates an (all-invalid) entry for `block`. Returns `(slot, evicted)`.
     fn insert(&mut self, block: u64) -> Option<(u32, bool)> {
         debug_assert!(!self.map.contains_key(&block));
-        let (s, evicted) = self.alloc_slot()?;
+        let alloc = self.alloc_slot()?;
+        self.insert_into(block, alloc)
+    }
+
+    /// Like [`Self::insert`] for a scan fill (see [`Self::alloc_slot_scan`]).
+    fn insert_scan(&mut self, block: u64, now_s: u32) -> Option<(u32, bool)> {
+        debug_assert!(!self.map.contains_key(&block));
+        let alloc = self.alloc_slot_scan(now_s)?;
+        self.insert_into(block, alloc)
+    }
+
+    fn insert_into(&mut self, block: u64, (s, evicted): (u32, bool)) -> Option<(u32, bool)> {
         let to_main = self.ghost_set.remove(&block);
         let sl = &mut self.slots[s as usize];
         sl.block = block;
@@ -448,6 +495,8 @@ pub struct RamCacheStats {
     pub standby_marks: AtomicU64,
     /// See `RamCacheStatus::merged_reads`.
     pub merged_reads: AtomicU64,
+    /// Scan fills skipped because no free or old enough slot was available.
+    pub scan_skips: AtomicU64,
 }
 
 /// Dirty sectors of one block captured for a flush ([`RamCache::flush_snapshot`]).
@@ -649,6 +698,10 @@ impl RamCache {
         if f < MAX_FREQ {
             sl.freq.store(f + 1, Ordering::Relaxed);
         }
+        let now_s = self.now_secs();
+        if sl.last_use.load(Ordering::Relaxed) != now_s {
+            sl.last_use.store(now_s, Ordering::Relaxed);
+        }
         true
     }
 
@@ -656,6 +709,21 @@ impl RamCache {
     /// Only whole sectors that are not valid yet are installed, and only if the epoch still equals
     /// `epoch0` and `still_current()` (evaluated under the shard lock) returns true.
     pub fn fill(&self, block: u64, off: usize, data: &[u8], epoch0: u64, still_current: impl FnOnce() -> bool) -> bool {
+        self.fill_ex(block, off, data, epoch0, false, still_current)
+    }
+
+    /// [`Self::fill`] with scan admission: with `scan` set, a block that is not resident yet only
+    /// gets a slot if one is free or an old enough clean slot can be evicted (see
+    /// `SCAN_EVICT_AGE_SECS`); otherwise the fill is skipped (counted in `scan_skips`).
+    pub fn fill_ex(
+        &self,
+        block: u64,
+        off: usize,
+        data: &[u8],
+        epoch0: u64,
+        scan: bool,
+        still_current: impl FnOnce() -> bool,
+    ) -> bool {
         if data.is_empty() {
             return false;
         }
@@ -669,18 +737,28 @@ impl RamCache {
             self.stats.fill_rejects.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        let now_s = self.now_secs();
         let s = match sh.map.get(&block) {
             Some(&s) => s,
-            None => match sh.insert(block) {
-                Some((s, evicted)) => {
-                    if evicted {
-                        self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            None => {
+                let ins = if scan { sh.insert_scan(block, now_s) } else { sh.insert(block) };
+                match ins {
+                    Some((s, evicted)) => {
+                        if evicted {
+                            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+                        }
+                        s
                     }
-                    s
+                    None => {
+                        if scan {
+                            self.stats.scan_skips.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return false;
+                    }
                 }
-                None => return false,
-            },
+            }
         };
+        sh.slots[s as usize].last_use.store(now_s, Ordering::Relaxed);
         let need = full & !sh.slots[s as usize].valid;
         if need != 0 {
             let dst = sh.slot_bytes_mut(s);
@@ -718,6 +796,9 @@ impl RamCache {
             },
             None => None,
         };
+        if let Some(s) = s {
+            sh.slots[s as usize].last_use.store(self.now_secs(), Ordering::Relaxed);
+        }
         let Some(s) = s else {
             return WriteToken { slot: None, epoch, unknown: touched };
         };
@@ -859,6 +940,10 @@ impl RamCache {
         self.created.elapsed().as_millis() as u64
     }
 
+    fn now_secs(&self) -> u32 {
+        self.created.elapsed().as_secs() as u32
+    }
+
     /// Enables or disables free-on-written (flushed blocks are reused first).
     pub fn set_free_on_written(&self, on: bool) {
         self.free_on_written.store(on, Ordering::Relaxed);
@@ -933,6 +1018,7 @@ impl RamCache {
             },
         };
         bump();
+        sh.slots[s as usize].last_use.store(self.now_secs(), Ordering::Relaxed);
         sh.slot_bytes_mut(s)[off..off + data.len()].copy_from_slice(data);
         if sh.mark_dirty(s, full, self.now_ms()) {
             self.dirty_total.fetch_add(1, Ordering::SeqCst);
