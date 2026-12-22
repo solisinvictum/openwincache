@@ -616,6 +616,8 @@ impl CacheEngine {
         let mut initial_policy = cfg.policy.clone();
         initial_policy.defer_write_secs =
             initial_policy.defer_write_secs.min(openwincache_protocol::MAX_DEFER_WRITE_SECS);
+        initial_policy.max_dirty_drain_secs =
+            initial_policy.max_dirty_drain_secs.min(openwincache_protocol::MAX_DIRTY_DRAIN_SECS);
         let flusher_ctx = Arc::new(FlusherContext {
             hdd: hdd.clone(),
             journal: journal.clone(),
@@ -2332,6 +2334,8 @@ impl CacheEngine {
         policy.block_size_kb = (self.block_size / 1024) as u32;
         policy.defer_write_secs =
             policy.defer_write_secs.min(openwincache_protocol::MAX_DEFER_WRITE_SECS);
+        policy.max_dirty_drain_secs =
+            policy.max_dirty_drain_secs.min(openwincache_protocol::MAX_DIRTY_DRAIN_SECS);
         self.read_cache.set_probation_pct(policy.probation_ratio_pct);
         self.policy_decay_gb.store(policy.decay_interval_gb, Ordering::Relaxed);
         self.policy_readahead.store(policy.readahead_blocks, Ordering::Relaxed);
