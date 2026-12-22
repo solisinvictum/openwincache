@@ -408,6 +408,8 @@ fn scattered_l1_hits_merge_into_one_lower_read() {
         eng.read(base + i * bs, &mut blk).unwrap();
     }
     assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+    // Merge precondition: the hit blocks (the gaps of the merged run) are also in the L2.
+    assert!(eng.telemetry().cache_used_bytes >= 8 * bs, "setup: hit blocks not in the L2");
     for i in 0..16u64 {
         assert_eq!(eng.l1_valid_mask((base + i * bs) / bs) != 0, i % 2 == 0, "setup: block {i}");
     }
@@ -420,8 +422,8 @@ fn scattered_l1_hits_merge_into_one_lower_read() {
     let mut full = vec![0u8; MIB as usize];
     eng.read(base, &mut full).unwrap();
     assert!(full == data, "second read returned wrong data");
-    for i in 1..15u64 {
-        assert_ne!(eng.l1_valid_mask((base + i * bs) / bs), 0, "block {i} not filled into the L1");
+    for i in 0..16u64 {
+        assert_eq!(eng.l1_valid_mask((base + i * bs) / bs), 0xFFFF, "block {i} not fully in the L1");
     }
     eng.shutdown().unwrap();
 }
