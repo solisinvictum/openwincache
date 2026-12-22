@@ -2633,6 +2633,8 @@ struct UpdaterRuntime {
     current_version: updater::version::AppVersion,
     available: Option<updater::version::AvailableUpdate>,
     downloaded_installer: Option<(String, PathBuf)>,
+    /// SHA-256 the downloaded installer was verified against; checked again right before launch.
+    downloaded_installer_sha256: Option<String>,
     release_notes_url: String,
     checking: bool,
     downloading: bool,
@@ -2657,6 +2659,7 @@ impl UpdaterRuntime {
             current_version,
             available: None,
             downloaded_installer: None,
+            downloaded_installer_sha256: None,
             release_notes_url,
             checking: false,
             downloading: false,
@@ -2975,6 +2978,7 @@ fn spawn_launch_installer(
     rt: Arc<Mutex<UpdaterRuntime>>,
     weak: slint::Weak<AppWindow>,
     exe_path: PathBuf,
+    expected_sha256: String,
 ) {
     // Guard against double-clicks while Setup is launching, and save pending release notes before
     // launching Setup so the updated build shows them offline.
@@ -3003,7 +3007,7 @@ fn spawn_launch_installer(
 
     let rt_done = rt.clone();
     let _ = std::thread::Builder::new().name("owc-launch-setup".into()).spawn(move || {
-        let res = updater::http::launch_installer(&exe_path);
+        let res = updater::http::launch_installer(&exe_path, &expected_sha256);
         if !matches!(res, Ok(updater::http::LaunchOutcome::Launched)) {
             rt_done.lock().launching = false;
         }
@@ -3103,8 +3107,9 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
         {
             let mut g = rt.lock();
             g.downloading = false;
-            if let Ok(ref path) = res {
+            if let Ok((ref path, ref sha)) = res {
                 g.downloaded_installer = Some((update.version.to_string(), path.clone()));
+                g.downloaded_installer_sha256 = Some(sha.clone());
             }
         }
 
@@ -3112,7 +3117,7 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(a) = w.upgrade() {
                 match res {
-                    Ok(_path) => {
+                    Ok(_) => {
                         a.set_update_phase("ready".into());
                         a.set_download_progress(1.0);
                         a.set_download_detail("".into());
@@ -3240,9 +3245,10 @@ fn wire_updater_callbacks(
                     .as_ref()
                     .filter(|(v, p)| expected_ver.as_deref() == Some(v.as_str()) && p.is_file())
                     .map(|(_, p)| p.clone())
+                    .zip(g.downloaded_installer_sha256.clone())
             };
-            if let Some(exe_path) = path {
-                spawn_launch_installer(rt_inst.clone(), w.clone(), exe_path);
+            if let Some((exe_path, sha256)) = path {
+                spawn_launch_installer(rt_inst.clone(), w.clone(), exe_path, sha256);
             } else {
                 spawn_update_download(rt_inst.clone(), w.clone());
             }

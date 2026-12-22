@@ -22,20 +22,44 @@ pub enum LaunchOutcome {
     Cancelled,
 }
 
-/// Validates that an update URL uses HTTPS and points to a trusted GitHub host.
+/// Largest installer download accepted (a Setup.exe is a few MB; bounds a runaway response).
+pub const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+
+/// True for the GitHub hosts updates may come from (`host` without port, any case).
+fn is_trusted_github_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let label_ok = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    host.split('.').all(label_ok)
+        && (host == "api.github.com" || host == "github.com" || host.ends_with(".githubusercontent.com"))
+}
+
+/// Validates that an update URL uses HTTPS on the default port and points to a trusted GitHub
+/// host. User info (`user@host`) is rejected: WinHTTP would connect to the part after the `@`.
 pub fn validate_github_https_url(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "Update URL must use HTTPS.".to_string())?;
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
-    let trusted = host == "api.github.com"
-        || host == "github.com"
-        || host.ends_with(".githubusercontent.com");
-    if !trusted {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains(['@', '\\']) || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Refusing malformed update URL.".into());
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if port.is_some_and(|p| p != "443") {
+        return Err("Update URL must use the default HTTPS port.".into());
+    }
+    if !is_trusted_github_host(host) {
         return Err(format!("Refusing untrusted update host: {host}"));
     }
     Ok(())
+}
+
+/// An ETag is sent back verbatim in `If-None-Match`: only a bounded, printable ASCII value without
+/// CR/LF is used (it comes from the server and from the local state file).
+pub fn is_valid_etag(tag: &str) -> bool {
+    !tag.is_empty() && tag.len() <= 512 && tag.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 #[cfg(windows)]
@@ -53,7 +77,9 @@ mod win {
         URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
         WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpQueryOption,
+        WinHttpSetOption, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_OPTION_URL,
     };
     const INTERNET_SCHEME_HTTPS: i32 = 2;
     use windows::Win32::System::Com::{
@@ -121,6 +147,10 @@ mod win {
             return Err("Update URL must use HTTPS.".into());
         }
         let host_len = comps.dwHostNameLength as usize;
+        // Check what WinHTTP will actually connect to, not only the string check above.
+        if comps.nPort != 443 || !is_trusted_github_host(&String::from_utf16_lossy(&host_buf[..host_len.min(host_buf.len())])) {
+            return Err("Refusing untrusted update host.".into());
+        }
         let path_len = comps.dwUrlPathLength as usize;
         let extra_len = comps.dwExtraInfoLength as usize;
 
@@ -201,8 +231,8 @@ mod win {
             headers.push_str("Accept: application/vnd.github+json\r\n");
             headers.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
         }
-        if let Some(tag) = etag.filter(|s| !s.trim().is_empty()) {
-            headers.push_str(&format!("If-None-Match: {}\r\n", tag.trim()));
+        if let Some(tag) = etag.map(str::trim).filter(|s| is_valid_etag(s)) {
+            headers.push_str(&format!("If-None-Match: {tag}\r\n"));
         }
         if !headers.is_empty() {
             let hdr_w: Vec<u16> = headers.encode_utf16().collect();
@@ -216,14 +246,37 @@ mod win {
             }
         }
 
+        // GitHub redirects asset downloads to its CDN: redirects stay allowed, but never to plain
+        // HTTP (the WinHTTP default, set explicitly), and the final URL is checked below.
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
+        unsafe {
+            WinHttpSetOption(Some(request.0 as *const c_void), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy))
+                .map_err(|e| format!("Failed to set redirect policy: {e}"))?;
+        }
+
         unsafe {
             WinHttpSendRequest(request.0, None, None, 0, 0, 0)
                 .map_err(|e| format!("Could not reach GitHub ({e}). Check your internet connection."))?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut())
                 .map_err(|e| format!("Did not receive a response from GitHub ({e})."))?;
         }
+        let final_url = query_final_url(request.0)?;
+        validate_github_https_url(&final_url)
+            .map_err(|e| format!("Update download was redirected to an untrusted location: {e}"))?;
 
         Ok((session, connect, request))
+    }
+
+    /// The URL the response came from (after redirects).
+    fn query_final_url(req: *mut c_void) -> Result<String, String> {
+        let mut buf = vec![0u16; 4096];
+        let mut size = (buf.len() * 2) as u32;
+        unsafe {
+            WinHttpQueryOption(req, WINHTTP_OPTION_URL, Some(buf.as_mut_ptr() as *mut c_void), &mut size)
+                .map_err(|e| format!("Could not read the response URL: {e}"))?;
+        }
+        let len = (size as usize / 2).min(buf.len());
+        Ok(String::from_utf16_lossy(&buf[..len]).trim_end_matches('\0').to_string())
     }
 
     fn query_status_code(req: *mut c_void) -> Result<u32, String> {
@@ -286,7 +339,7 @@ mod win {
             return Err(format!("GitHub returned HTTP {status}."));
         }
 
-        let etag_out = query_header_string(req.0, WINHTTP_QUERY_ETAG);
+        let etag_out = query_header_string(req.0, WINHTTP_QUERY_ETAG).filter(|t| is_valid_etag(t));
         let mut body = Vec::new();
         let mut chunk = [0u8; 16 * 1024];
         loop {
@@ -334,6 +387,9 @@ mod win {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(expected_size_hint);
+        if total_bytes > MAX_INSTALLER_BYTES {
+            return Err("Download failed: the installer is larger than allowed.".into());
+        }
 
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
@@ -369,6 +425,11 @@ mod win {
             }
             if read == 0 {
                 break;
+            }
+            if downloaded + read as u64 > MAX_INSTALLER_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                return Err("Download failed: the installer is larger than allowed.".into());
             }
             let slice = &buf[..read as usize];
             file.write_all(slice)
@@ -419,9 +480,33 @@ mod win {
         Ok(())
     }
 
-    pub fn launch_installer(exe_path: &Path) -> Result<LaunchOutcome, String> {
-        if !exe_path.is_file() {
-            return Err("Downloaded installer file could not be found.".into());
+    /// Launches the downloaded installer (UAC elevates it) after checking its SHA-256 once more.
+    /// The file stays open without write or delete sharing until Setup has started, so nothing
+    /// can swap it between the check and the launch.
+    pub fn launch_installer(exe_path: &Path, expected_sha256: &str) -> Result<LaunchOutcome, String> {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(exe_path)
+            .map_err(|_| "Downloaded installer file could not be found.".to_string())?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = locked
+                .read(&mut buf)
+                .map_err(|e| format!("Could not read the downloaded installer: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if !hasher.finalize_hex().eq_ignore_ascii_case(expected_sha256) {
+            drop(locked);
+            let _ = std::fs::remove_file(exe_path);
+            return Err("The downloaded installer changed after verification and was deleted. Download it again.".into());
         }
         let _com = init_com();
         let verb_w = wide("open");
@@ -438,7 +523,9 @@ mod win {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        match unsafe { ShellExecuteExW(&mut sei) } {
+        let res = unsafe { ShellExecuteExW(&mut sei) };
+        drop(locked);
+        match res {
             Ok(()) => Ok(LaunchOutcome::Launched),
             Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(LaunchOutcome::Cancelled),
             Err(e) => Err(format!("Could not start installer: {e}")),
@@ -477,7 +564,7 @@ pub fn open_url_in_browser(_url: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn launch_installer(_exe_path: &Path) -> Result<LaunchOutcome, String> {
+pub fn launch_installer(_exe_path: &Path, _expected_sha256: &str) -> Result<LaunchOutcome, String> {
     Err("Launching installers is only supported on Windows.".into())
 }
 
@@ -502,5 +589,19 @@ mod tests {
         assert!(validate_github_https_url("http://github.com/openwincache/openwincache").is_err());
         assert!(validate_github_https_url("https://evil.example.com/setup.exe").is_err());
         assert!(validate_github_https_url("https://notgithub.com/setup.exe").is_err());
+        // Review 83c26f4c: user info would make WinHTTP connect to the host after the `@`.
+        assert!(validate_github_https_url("https://github.com:443@evil.com/setup.exe").is_err());
+        assert!(validate_github_https_url("https://github.com@evil.com/setup.exe").is_err());
+        assert!(validate_github_https_url("https://github.com:8443/setup.exe").is_err());
+        assert!(validate_github_https_url("https://github.com:443/setup.exe").is_ok());
+        assert!(validate_github_https_url("https://evil.com\\.github.com/setup.exe").is_err());
+    }
+
+    #[test]
+    fn etags_are_printable_ascii_only() {
+        assert!(is_valid_etag("W/\"abc123\""));
+        assert!(!is_valid_etag("\"x\"\r\nX-Injected: 1"));
+        assert!(!is_valid_etag(""));
+        assert!(!is_valid_etag(&"a".repeat(513)));
     }
 }
