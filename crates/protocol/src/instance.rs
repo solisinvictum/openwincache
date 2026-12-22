@@ -22,7 +22,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ResetEvent, SetEvent, WaitForSingleObject,
-    EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
+    EVENT_MODIFY_STATE, MUTEX_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
 pub const UI_MUTEX: &str = r"Local\OpenWinCache.UI";
@@ -30,8 +30,13 @@ pub const UI_SHOW_EVENT: &str = r"Local\OpenWinCache.UI.Show";
 pub const UI_EXIT_EVENT: &str = r"Local\OpenWinCache.UI.Exit";
 pub const TRAY_MUTEX: &str = r"Local\OpenWinCache.Tray";
 
-/// Authenticated Users + SYSTEM + Admins full access, low mandatory label (no-write-up).
-const SHARED_OBJECT_SDDL: &str = "D:(A;;GA;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;LW)";
+/// DACLs for the shared named objects: Authenticated Users get only the rights they need
+/// (no WRITE_DAC/WRITE_OWNER, so they cannot rewrite the DACL or squat via ownership), while
+/// SYSTEM and Admins keep full access. The creator owns the object and keeps implicit full
+/// control. Low mandatory label (no-write-up) lets a medium-integrity tray signal objects of a
+/// high-integrity UI.
+const MUTEX_SDDL: &str = "D:(A;;0x00100001;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;LW)";
+const EVENT_SDDL: &str = "D:(A;;0x00100002;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;LW)";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -45,8 +50,8 @@ fn to_io(e: windows::core::Error) -> io::Error {
 struct SharedSd(PSECURITY_DESCRIPTOR);
 
 impl SharedSd {
-    fn new() -> Option<Self> {
-        let sddl = wide(SHARED_OBJECT_SDDL);
+    fn new(sddl: &str) -> Option<Self> {
+        let sddl = wide(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -101,17 +106,30 @@ pub enum InstanceLock {
 /// Creates/opens the named mutex `name` and tries to own it, waiting up to `wait` for a previous
 /// owner to exit (used by the elevated UI relaunch, whose unelevated parent is still exiting).
 pub fn acquire_instance(name: &str, wait: Duration) -> io::Result<InstanceLock> {
-    let sd = SharedSd::new();
-    let sa = sd.as_ref().map(|s| s.attrs());
     let wname = wide(name);
+    // Open an existing mutex with only the rights we need. CreateMutexW would request full
+    // access on an existing object and fail against a restrictive DACL (e.g. a squatter's),
+    // so fall back to CreateMutexW only when the object does not exist yet.
     let h = match unsafe {
-        CreateMutexW(sa.as_ref().map(|a| a as *const _), false, PCWSTR(wname.as_ptr()))
+        OpenMutexW(MUTEX_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wname.as_ptr()))
     } {
         Ok(h) => h,
-        // Exists but was created by someone whose DACL denies us: definitely another instance.
-        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
-            return Ok(InstanceLock::AlreadyRunning)
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
+            let sd = SharedSd::new(MUTEX_SDDL);
+            let sa = sd.as_ref().map(|s| s.attrs());
+            match unsafe {
+                CreateMutexW(sa.as_ref().map(|a| a as *const _), false, PCWSTR(wname.as_ptr()))
+            } {
+                Ok(h) => h,
+                // Exists but was created by someone whose DACL denies us: definitely another instance.
+                Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                    return Ok(InstanceLock::AlreadyRunning)
+                }
+                Err(e) => return Err(to_io(e)),
+            }
         }
+        // Exists but the existing object's DACL denies us: another instance (or a squatter).
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(InstanceLock::AlreadyRunning),
         Err(e) => return Err(to_io(e)),
     };
     let guard = NamedHandle(h);
@@ -143,9 +161,18 @@ impl NamedEvent {
     /// Creates the event (or opens it if another process already did). Starts non-signaled when
     /// created; an existing event keeps its current state.
     pub fn create(name: &str) -> io::Result<(Self, bool)> {
-        let sd = SharedSd::new();
-        let sa = sd.as_ref().map(|s| s.attrs());
         let wname = wide(name);
+        // Open an existing event with only the rights we need (CreateEventW would request full
+        // access on an existing object and fail against a restrictive DACL).
+        match unsafe {
+            OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wname.as_ptr()))
+        } {
+            Ok(h) => return Ok((NamedEvent(NamedHandle(h)), true)),
+            Err(e) if e.code() != ERROR_FILE_NOT_FOUND.to_hresult() => return Err(to_io(e)),
+            _ => {}
+        }
+        let sd = SharedSd::new(EVENT_SDDL);
+        let sa = sd.as_ref().map(|s| s.attrs());
         let h = unsafe {
             CreateEventW(sa.as_ref().map(|a| a as *const _), true, false, PCWSTR(wname.as_ptr()))
         }

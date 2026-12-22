@@ -44,16 +44,16 @@ impl SequentialDetector {
 
     pub fn observe(&self, offset: u64, len: u64) -> StreamInfo {
         let mut g = self.inner.lock();
-        g.1 += 1;
+        g.1 = g.1.wrapping_add(1);
         let tick = g.1;
         let streams = &mut g.0;
         if let Some(s) = streams.iter_mut().find(|s| s.next == offset) {
-            s.run_bytes += len;
-            s.next = offset + len;
+            s.run_bytes = s.run_bytes.saturating_add(len);
+            s.next = offset.saturating_add(len);
             s.last_access = tick;
             return StreamInfo { is_sequential: true, run_bytes: s.run_bytes };
         }
-        let st = Stream { next: offset + len, run_bytes: len, last_access: tick };
+        let st = Stream { next: offset.saturating_add(len), run_bytes: len, last_access: tick };
         if streams.len() < MAX_STREAMS {
             streams.push(st);
         } else if let Some(victim) = streams.iter_mut().min_by_key(|s| s.last_access) {

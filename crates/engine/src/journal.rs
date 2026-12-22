@@ -358,8 +358,10 @@ impl WriteBackJournal {
         block_size: u64,
         head_l: u64,
         flushed_seq: u64,
+        hdd_capacity: u64,
     ) -> io::Result<Self> {
         let j = Self::new(store.clone(), base, size, block_size, head_l, flushed_seq);
+        let max_len = j.max_data_len() as u64;
         {
             let mut st = j.state.write();
             let mut p = head_l;
@@ -367,6 +369,10 @@ impl WriteBackJournal {
             let mut first = vec![0u8; REC_ALIGN as usize];
             while p - head_l < size {
                 let phys = p % size;
+                // A (tampered) head close to the ring end must not read past the journal.
+                if phys + REC_ALIGN > size {
+                    break;
+                }
                 store.read_at(base + phys, &mut first)?;
                 let Some((flags, seq, hdd_off, len, rec_bytes, data_crc)) = Self::decode_header(&first) else { break };
                 if seq != expected {
@@ -379,7 +385,7 @@ impl WriteBackJournal {
                 }
                 let rb = rec_bytes as u64;
                 if len == 0
-                    || hdd_off.checked_add(len as u64).is_none()
+                    || len as u64 > max_len
                     || rb % REC_ALIGN != 0
                     || (HDR_LEN as u64 + len as u64) > rb
                     || rb != align_rec(HDR_LEN + len as usize) as u64
@@ -387,6 +393,14 @@ impl WriteBackJournal {
                     || (p - head_l) + rb > size
                 {
                     break;
+                }
+                // A CRC-valid record outside the HDD is never written by us: the store was
+                // tampered with or belongs to another disk. Fail closed instead of flushing it.
+                if hdd_off.checked_add(len as u64).map_or(true, |e| e > hdd_capacity) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "journal record beyond the HDD capacity",
+                    ));
                 }
                 let mut rec = vec![0u8; rb as usize];
                 rec[..REC_ALIGN as usize].copy_from_slice(&first);
@@ -410,6 +424,9 @@ impl WriteBackJournal {
     /// Appends one record. Returns its sequence number, or `StorageFull` if the ring has no room.
     pub fn append(&self, hdd_offset: u64, data: &[u8]) -> io::Result<u64> {
         assert!(!data.is_empty() && data.len() <= self.max_data_len());
+        if hdd_offset.checked_add(data.len() as u64).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "journal record range overflows"));
+        }
         let _g = self.append_lock.lock();
         let rec_bytes = align_rec(HDR_LEN + data.len()) as u64;
         let (tail_l, head_l, next_seq) = {
@@ -599,7 +616,12 @@ impl WriteBackJournal {
         if s.overlays.is_empty() {
             return Ok(Vec::new());
         }
-        let end = start + len;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(end) = start.checked_add(len) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "overlay range overflows"));
+        };
         let b0 = start / self.block_size;
         let b1 = (end - 1) / self.block_size;
         let mut seqs: Vec<u64> = Vec::new();
@@ -992,13 +1014,28 @@ mod tests {
         for i in 4..6 {
             j.append(i * 10_000, &vec![i as u8; 10_000]).unwrap();
         }
-        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, head, fs).unwrap();
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, head, fs, u64::MAX).unwrap();
         assert_eq!(r.dirty_records(), 4);
         assert_eq!(r.next_seq(), j.next_seq());
         let v = r.snapshot_overlays(5 * 10_000, 10_000).unwrap();
         assert!(v[0].1.iter().all(|&b| b == 5));
         // recovered journal keeps appending contiguously
         r.append(0, &[1u8; 512]).unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_records_beyond_hdd_capacity_and_empty_snapshot() {
+        let s = store();
+        let j = jr(&s);
+        j.append(1 << 20, &[7u8; 4096]).unwrap();
+        // The record ends at 1 MiB + 4 KiB: a smaller HDD means a foreign/tampered store.
+        let err = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0, 1 << 20).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0, (1 << 20) + 4096).unwrap();
+        assert_eq!(r.dirty_records(), 1);
+        // Zero-length lookups return nothing instead of wrapping the block range.
+        assert!(r.snapshot_overlays(0, 0).unwrap().is_empty());
+        assert!(r.snapshot_overlays(u64::MAX, 2).is_err());
     }
 
     #[test]
@@ -1010,7 +1047,7 @@ mod tests {
         j.append(8192, &[3u8; 4000]).unwrap();
         // corrupt the second record's data (record 2 starts at BASE + 4096)
         s.write_at(BASE + 4096 + 200, &[0xEE; 16]).unwrap();
-        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0).unwrap();
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, 0, 0, u64::MAX).unwrap();
         assert_eq!(r.dirty_records(), 1, "records after the first torn record are discarded");
         assert_eq!(r.next_seq(), 2);
     }
@@ -1026,7 +1063,7 @@ mod tests {
         let c = j.plan_completion(&b);
         j.complete(&b, &c);
         // Recovering from the post-flush head must see nothing even though old records remain on disk.
-        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, c.head_l, c.flushed_seq).unwrap();
+        let r = WriteBackJournal::recover(s.clone(), BASE, SIZE, 65536, c.head_l, c.flushed_seq, u64::MAX).unwrap();
         assert_eq!(r.dirty_records(), 0);
         assert_eq!(r.next_seq(), c.flushed_seq + 1);
     }

@@ -338,9 +338,23 @@ impl Superblock {
                 if is_v2 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64 } else { 0 }
             }),
         };
+        // The CRC is unkeyed: reject values no writer of ours produces (the engine compares the
+        // full geometry against the expected layout before trusting it).
+        let bs = sb.block_size;
+        if !(512..=1024 * 1024).contains(&bs)
+            || !bs.is_power_of_two()
+            || sb.generation > MAX_GENERATION
+            || !(sb.index_active_slot <= 1 || sb.index_active_slot == IDX_SLOT_NONE)
+        {
+            return None;
+        }
         Some(sb)
     }
 }
+
+/// Generations above this are rejected on load, so `write` can never wrap the counter
+/// (2^62 writes are unreachable; a crafted u64::MAX copy would otherwise win forever).
+const MAX_GENERATION: u64 = 1 << 62;
 
 pub struct SuperblockManager {
     store: Arc<dyn CacheStore>,
@@ -377,6 +391,9 @@ impl SuperblockManager {
     pub fn write(&self, sb: &mut Superblock) -> io::Result<()> {
         let mut st = self.state.lock();
         let gen = st.0 + 1;
+        if gen > MAX_GENERATION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "superblock generation exhausted"));
+        }
         let slot = if st.1 == 0 { 1 } else { 0 };
         sb.generation = gen;
         let encoded = sb.encode();
@@ -466,6 +483,19 @@ mod tests {
         let dec = Superblock::decode(&sb.encode()).unwrap();
         assert_eq!((dec.drain_seek_us, dec.drain_seq_bps), (0, 0));
         assert_eq!(dec.drain_gap_costs, [0; crate::flusher::DRAIN_GAP_BUCKETS]);
+    }
+
+    #[test]
+    fn crafted_generation_and_block_size_are_rejected() {
+        let mut sb = Superblock::layout(4 << 20, 65536, 12, 4096).unwrap();
+        sb.generation = u64::MAX;
+        assert!(Superblock::decode(&sb.encode()).is_none(), "a wrapping generation never wins");
+        sb.generation = 1;
+        sb.block_size = 0;
+        assert!(Superblock::decode(&sb.encode()).is_none());
+        sb.block_size = 65536;
+        sb.index_active_slot = 7;
+        assert!(Superblock::decode(&sb.encode()).is_none());
     }
 
     #[test]
