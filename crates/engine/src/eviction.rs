@@ -105,6 +105,9 @@ struct EvictState {
     ghost: VecDeque<u64>,
     ghost_set: BlockSet,
     free: Vec<u32>,
+    /// Slots handed out by `reserve*` and not yet committed or released. `clear()` must not put
+    /// them back on the free list, or one slot could end up holding two blocks.
+    reserved: HashSet<u32>,
     small_target: usize,
     ghost_cap: usize,
 }
@@ -207,6 +210,7 @@ impl S3FifoCache {
                 ghost: VecDeque::new(),
                 ghost_set: HashSet::with_hasher(BlockBuildHasher),
                 free: (0..total_slots as u32).rev().collect(),
+                reserved: HashSet::new(),
                 small_target,
                 ghost_cap: total_slots.saturating_sub(small_target).max(1),
             }),
@@ -321,6 +325,7 @@ impl S3FifoCache {
             None => self.evict_one(&mut st)?,
         };
         let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
+        st.reserved.insert(slot);
         Some(Reservation { slot, to_main })
     }
 
@@ -333,6 +338,7 @@ impl S3FifoCache {
         let mut st = self.state.lock();
         let slot = st.free.pop()?;
         let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
+        st.reserved.insert(slot);
         Some(Reservation { slot, to_main })
     }
 
@@ -364,6 +370,7 @@ impl S3FifoCache {
         let mut st = self.state.lock();
         if let Some(slot) = st.free.pop() {
             let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
+            st.reserved.insert(slot);
             return Some((Reservation { slot, to_main }, false));
         }
 
@@ -401,6 +408,7 @@ impl S3FifoCache {
 
         let slot = victim?;
         let to_main = pinned || freq_hint >= 2 || st.ghost_set.remove(&block);
+        st.reserved.insert(slot);
         Some((Reservation { slot, to_main }, true))
     }
 
@@ -520,7 +528,11 @@ impl S3FifoCache {
     }
 
     pub fn release(&self, slot: u32) {
-        self.state.lock().free.push(slot);
+        let mut st = self.state.lock();
+        // Only an outstanding reservation goes back: never push a slot onto the free list twice.
+        if st.reserved.remove(&slot) {
+            st.free.push(slot);
+        }
     }
 
     /// Publishes the block with an optional payload CRC32C. `still_valid` is evaluated under the shard lock.
@@ -538,6 +550,10 @@ impl S3FifoCache {
         still_valid: impl FnOnce() -> bool,
     ) -> bool {
         let mut st = self.state.lock();
+        if !st.reserved.remove(&res.slot) {
+            // Not an outstanding reservation of this cache: publishing it could alias a slot.
+            return false;
+        }
         let mut shard = self.shards[shard_of(block)].write();
         if !still_valid() || shard.contains_key(&block) {
             st.free.push(res.slot);
@@ -758,6 +774,7 @@ impl S3FifoCache {
                 ghost: VecDeque::new(),
                 ghost_set: HashSet::with_hasher(BlockBuildHasher),
                 free,
+                reserved: HashSet::new(),
                 small_target,
                 ghost_cap: total_slots.saturating_sub(small_target).max(1),
             }),
@@ -801,7 +818,8 @@ impl S3FifoCache {
         if start_block > end_block_inclusive || self.resident.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-        let span = end_block_inclusive - start_block + 1;
+        // `end - start` cannot underflow here; `+ 1` overflows for the full range.
+        let span = (end_block_inclusive - start_block).saturating_add(1);
         let mut count = 0usize;
         if span <= 4096 {
             for b in start_block..=end_block_inclusive {
@@ -860,7 +878,8 @@ impl S3FifoCache {
         st.main_count = 0;
         st.ghost.clear();
         st.ghost_set.clear();
-        st.free = (0..self.total_slots as u32).rev().collect();
+        let st = &mut *st;
+        st.free = (0..self.total_slots as u32).rev().filter(|s| !st.reserved.contains(s)).collect();
         self.resident.store(0, Ordering::Relaxed);
     }
 
@@ -1181,6 +1200,33 @@ mod tests {
         for b in 0..8 {
             assert!(insert(&c, b + 100, 0, false));
         }
+    }
+
+    #[test]
+    fn clear_keeps_outstanding_reservation_slots_out_of_free_list() {
+        let c = S3FifoCache::new(4, 10);
+        let r = c.reserve_no_evict(1, 0, false).unwrap();
+        let held = r.slot;
+        c.clear();
+        assert!(c.commit(1, r, false, || true));
+        let mut slots = vec![held];
+        while let Some(r2) = c.reserve_no_evict(slots.len() as u64 + 10, 0, false) {
+            assert_ne!(r2.slot, held, "slot of the outstanding reservation handed out twice");
+            slots.push(r2.slot);
+            c.release(r2.slot);
+            break;
+        }
+        assert_eq!(c.free_slots(), 3);
+        // A release of a slot that is not reserved must not duplicate it.
+        c.release(held);
+        assert_eq!(c.free_slots(), 3);
+    }
+
+    #[test]
+    fn invalidate_range_full_span_does_not_wrap() {
+        let c = S3FifoCache::new(8, 10);
+        insert(&c, 5, 0, false);
+        assert_eq!(c.invalidate_range(0, u64::MAX, |_| {}), 1);
     }
 
     #[test]

@@ -244,6 +244,12 @@ fn max_conns_setting() -> Option<u32> {
     (n > 1).then_some(n)
 }
 
+/// CHAP credentials for the loopback login (MSiSCSI `ISCSI_CHAP_AUTH_TYPE`).
+pub struct ChapCreds {
+    pub username: String,
+    pub password: Vec<u8>,
+}
+
 pub struct MsIscsiApi {
     dll: HMODULE,
 }
@@ -381,13 +387,14 @@ impl MsIscsiApi {
         target_iqn: &str,
         ip: &str,
         port: u16,
+        chap: Option<&ChapCreds>,
     ) -> io::Result<IscsiUniqueSessionId> {
         let max_conns = max_conns_setting();
-        match self.login_loopback(target_iqn, ip, port, max_conns) {
+        match self.login_loopback(target_iqn, ip, port, max_conns, chap) {
             Err(e) if max_conns.is_some() => {
                 // An initiator that refuses the MC/S login still gets a working single-connection session.
                 tracing::warn!(error = %e, "MC/S login failed, retrying with one connection");
-                self.login_loopback(target_iqn, ip, port, None)
+                self.login_loopback(target_iqn, ip, port, None, chap)
             }
             r => r,
         }
@@ -399,6 +406,7 @@ impl MsIscsiApi {
         ip: &str,
         port: u16,
         max_conns: Option<u32>,
+        chap: Option<&ChapCreds>,
     ) -> io::Result<IscsiUniqueSessionId> {
         let add_fn: FnAddStaticTarget = unsafe {
             let p = GetProcAddress(self.dll, PCSTR(b"AddIScsiStaticTargetW\0".as_ptr()))
@@ -413,21 +421,43 @@ impl MsIscsiApi {
         let iqn = wide(target_iqn);
         let portal = Self::portal(ip, port);
         // MC/S: more than one connection per session when max_conns is set.
+        // CHAP (ISCSI_CHAP_AUTH_TYPE = 1): AUTH_TYPE (0x80) | USERNAME (0x20) | PASSWORD (0x40)
+        // in information_specified; the buffers must stay alive for the duration of the calls.
+        let chap_user = chap.map(|c| c.username.as_bytes().to_vec());
+        let chap_pass = chap.map(|c| c.password.clone());
+        let (info_specified, auth_type, ulen, plen, uptr, pptr) = match (&chap_user, &chap_pass) {
+            (Some(u), Some(p)) => (
+                (if max_conns.is_some() { 0x0000_0004 } else { 0 }) | 0x80 | 0x20 | 0x40,
+                1,
+                u.len() as u32,
+                p.len() as u32,
+                u.as_ptr() as *mut u8,
+                p.as_ptr() as *mut u8,
+            ),
+            _ => (
+                if max_conns.is_some() { 0x0000_0004 } else { 0 },
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+        };
         let opts = IscsiLoginOptions {
             version: 0,
             // ISCSI_LOGIN_OPTIONS_MAXIMUM_CONNECTIONS
-            information_specified: if max_conns.is_some() { 0x0000_0004 } else { 0 },
+            information_specified: info_specified,
             login_flags: 0,
-            auth_type: 0,
+            auth_type,
             header_digest: 0,
             data_digest: 0,
             maximum_connections: max_conns.unwrap_or(1),
             default_time2_wait: 2,
             default_time2_retain: 0,
-            username_length: 0,
-            password_length: 0,
-            username: std::ptr::null_mut(),
-            password: std::ptr::null_mut(),
+            username_length: ulen,
+            password_length: plen,
+            username: uptr,
+            password: pptr,
         };
 
         let mut last_rc = 0u32;

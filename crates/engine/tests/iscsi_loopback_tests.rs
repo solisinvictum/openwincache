@@ -2,6 +2,7 @@ use openwincache_engine::backend::virtual_dev::{
     Backing, VirtualCacheConfig, VirtualCacheStore, VirtualDisk, VirtualDiskConfig,
 };
 use openwincache_engine::iscsi::{IscsiInitiatorClient, IscsiTargetServer, DEFAULT_TARGET_IQN};
+use openwincache_engine::iscsi::target::ChapConfig;
 use openwincache_engine::{CacheEngine, EngineConfig, IndexReloadReason};
 use openwincache_protocol::{CacheMode, EnginePolicy, ServiceMode};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -559,6 +560,212 @@ mod pipelined_reads {
             assert!(got.data[&(400 + i)].iter().all(|b| *b == 0xAB), "read {i} after write saw old data");
         }
         drop(s);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+}
+
+/// Security-audit regression tests (findings 2, 14, 15, 16, 18).
+mod security_audit {
+    use super::*;
+    use openwincache_engine::iscsi::pdu::*;
+    use std::net::TcpStream;
+
+    const DISK: usize = 8 * 1024 * 1024;
+
+    fn engine() -> std::sync::Arc<CacheEngine> {
+        let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
+            capacity_bytes: DISK as u64,
+            sector_size: 512,
+            backing: Backing::Memory,
+            ..Default::default()
+        })
+        .unwrap();
+        let ssd = VirtualCacheStore::new_shared(VirtualCacheConfig {
+            capacity_bytes: 2 * 1024 * 1024,
+            backing: Backing::Memory,
+            ..Default::default()
+        })
+        .unwrap();
+        CacheEngine::new(hdd, ssd, EngineConfig::default()).unwrap()
+    }
+
+    /// Raw login on a fresh connection; returns (stream, login response).
+    fn raw_login(addr: SocketAddr, isid: [u8; 6], tsih: u16) -> (TcpStream, Pdu) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut l = Pdu::new(OP_LOGIN_REQ);
+        l.set_flags(0x80 | (1 << 2) | 3);
+        l.set_isid(&isid);
+        l.set_u16_at(14, tsih);
+        l.set_itt(1);
+        l.set_u32_at(24, 1);
+        l.data = encode_kv(&[
+            ("InitiatorName", "iqn.2026-04.org.openwincache:audit-test"),
+            ("SessionType", "Normal"),
+            ("TargetName", DEFAULT_TARGET_IQN),
+            ("MaxConnections", "2"),
+        ]);
+        l.write_to(&mut s).unwrap();
+        let r = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(r.opcode(), OP_LOGIN_RESP);
+        (s, r)
+    }
+
+    #[test]
+    fn chap_login_success_and_failure() {
+        let engine = engine();
+        let secret = b"audit-secret-12".to_vec();
+        let srv = IscsiTargetServer::start_with_chap(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+            Some(ChapConfig { username: "owc".to_string(), secret: secret.clone() }),
+        )
+        .unwrap();
+        // Correct secret: login + a SCSI command work.
+        let mut c = IscsiInitiatorClient::connect_chap(srv.local_addr(), DEFAULT_TARGET_IQN, "owc", &secret).unwrap();
+        c.test_unit_ready().unwrap();
+        c.logout().unwrap();
+        // Wrong secret: the CHAP_R check fails and the login is rejected (status class 2, detail 1).
+        let err = IscsiInitiatorClient::connect_chap(srv.local_addr(), DEFAULT_TARGET_IQN, "owc", b"wrong-secret-1").err().expect("login with a wrong secret must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        // Skipping the security stage (straight to the operational stage) is an auth failure.
+        let (mut raw, r) = raw_login(srv.local_addr(), [0x40, 0, 1, 2, 3, 5], 0);
+        assert_eq!((r.bhs[36], r.bhs[37]), (2, 1), "login without CHAP must be rejected");
+        assert_eq!(r.u16_at(14), 0, "no session for an unauthenticated login");
+        assert!(Pdu::read_from(&mut raw).is_err(), "connection must be closed");
+        // A client without a secret cannot log in either.
+        assert!(IscsiInitiatorClient::connect(srv.local_addr(), DEFAULT_TARGET_IQN).is_err());
+        // No CHAP config on a second target keeps the legacy AuthMethod=None behaviour.
+        let srv2 = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+        )
+        .unwrap();
+        let mut c2 = IscsiInitiatorClient::connect(srv2.local_addr(), DEFAULT_TARGET_IQN).unwrap();
+        c2.test_unit_ready().unwrap();
+        c2.logout().unwrap();
+        srv.shutdown();
+        srv2.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn lba_wraparound_and_oversized_transfer_rejected() {
+        let engine = engine();
+        let srv = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+        )
+        .unwrap();
+        let (mut s, r) = raw_login(srv.local_addr(), [0x40, 0, 1, 2, 3, 9], 0);
+        assert_eq!(r.bhs[36], 0);
+
+        // WRITE(16) with LBA 2^55: 2^55 * 512 wraps to 0 without checked arithmetic and would
+        // silently write block 0; it must now be rejected as LBA OUT OF RANGE (0x21).
+        let mut w = Pdu::new(OP_SCSI_CMD);
+        w.set_flags(0xA0); // F + W
+        w.set_itt(10);
+        w.set_u32_at(20, 512);
+        w.set_u32_at(24, 2);
+        w.bhs[32] = 0x8A;
+        w.bhs[34..42].copy_from_slice(&0x0020_0000_0000_0000u64.to_be_bytes());
+        w.bhs[42..46].copy_from_slice(&1u32.to_be_bytes());
+        w.data = vec![0xAB; 512];
+        w.write_to(&mut s).unwrap();
+        let resp = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(resp.opcode(), OP_SCSI_RESP);
+        assert_eq!(resp.bhs[3], 0x02, "wraparound LBA must be CHECK CONDITION");
+        assert_eq!(resp.data[2 + 2], 0x05, "sense key ILLEGAL REQUEST");
+        assert_eq!(resp.data[2 + 12], 0x21, "ASC LBA OUT OF RANGE");
+
+        // READ(16) with 2^31 blocks (1 TiB) exceeds MAX_TRANSFER and must be rejected with
+        // INVALID FIELD IN CDB (0x24) before any allocation.
+        let mut rd = Pdu::new(OP_SCSI_CMD);
+        rd.set_flags(0xC0); // F + R
+        rd.set_itt(11);
+        rd.set_u32_at(20, 0x8000_0000);
+        rd.set_u32_at(24, 3);
+        rd.bhs[32] = 0x88;
+        rd.bhs[42..46].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+        rd.write_to(&mut s).unwrap();
+        let resp = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(resp.opcode(), OP_SCSI_RESP);
+        assert_eq!(resp.bhs[3], 0x02);
+        assert_eq!(resp.data[2 + 12], 0x24, "oversized READ must be INVALID FIELD IN CDB");
+        drop(s);
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn malformed_data_out_closes_connection() {
+        let engine = engine();
+        let srv = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+        )
+        .unwrap();
+        let (mut s, r) = raw_login(srv.local_addr(), [0x40, 0, 1, 2, 4, 1], 0);
+        assert_eq!(r.bhs[36], 0);
+
+        // 4 KiB WRITE without immediate data -> one R2T for 4096 bytes.
+        let mut w = Pdu::new(OP_SCSI_CMD);
+        w.set_flags(0xA0);
+        w.set_itt(20);
+        w.set_u32_at(20, 4096);
+        w.set_u32_at(24, 2);
+        w.bhs[32] = 0x2A;
+        w.bhs[34..38].copy_from_slice(&0u32.to_be_bytes());
+        w.bhs[39..41].copy_from_slice(&8u16.to_be_bytes());
+        w.write_to(&mut s).unwrap();
+        let r2t = Pdu::read_from(&mut s).unwrap();
+        assert_eq!(r2t.opcode(), OP_R2T);
+        assert_eq!(r2t.u32_at(44), 4096);
+
+        // Data-Out with a wrong TTT must be rejected: the connection is closed instead of the
+        // payload being silently appended at offset 0.
+        let mut dout = Pdu::new(OP_DATA_OUT);
+        dout.set_final(true);
+        dout.set_itt(20);
+        dout.set_u32_at(20, 0xDEAD_BEEF);
+        dout.set_u32_at(36, 0);
+        dout.set_u32_at(40, 0);
+        dout.data = vec![0x11; 4096];
+        dout.write_to(&mut s).unwrap();
+        let err = Pdu::read_from(&mut s).unwrap_err();
+        assert!(
+            matches!(err.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted),
+            "connection must be closed, got {err:?}"
+        );
+        srv.shutdown();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn isid_mismatch_on_additional_connection_rejected() {
+        let engine = engine();
+        let srv = IscsiTargetServer::start(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            DEFAULT_TARGET_IQN,
+            engine.clone(),
+        )
+        .unwrap();
+        srv.set_max_connections(2);
+        let (_c1, r1) = raw_login(srv.local_addr(), [0x40, 0, 1, 2, 3, 7], 0);
+        assert_eq!(r1.bhs[36], 0);
+        let tsih = r1.u16_at(14);
+        assert_ne!(tsih, 0);
+        // Same ISID joins; a different ISID is rejected (target failure).
+        let (_c2, r2) = raw_login(srv.local_addr(), [0x40, 0, 1, 2, 3, 7], tsih);
+        assert_eq!(r2.bhs[36], 0);
+        let (_c3, r3) = raw_login(srv.local_addr(), [0x40, 0, 9, 9, 9, 9], tsih);
+        assert_eq!((r3.bhs[36], r3.bhs[37]), (0x02, 0x0A), "ISID mismatch must be rejected");
         srv.shutdown();
         engine.shutdown().unwrap();
     }

@@ -114,11 +114,17 @@ pub fn flush_pending_writes(ssd: Arc<dyn CacheStore>, hdd: &dyn BlockDevice) -> 
 
 fn belongs_to_other_hdd(sb: &Superblock, hdd: &dyn BlockDevice) -> bool {
     let fp = hdd.disk_fingerprint();
-    (sb.hdd_fingerprint != 0 && fp != 0 && sb.hdd_fingerprint != fp)
-        || (sb.hdd_capacity != 0 && sb.hdd_capacity != hdd.capacity_bytes())
+    // A zeroed identity field is only a wildcard in legacy v1 superblocks, which may lack it.
+    let legacy = sb.version == SB_VERSION_V1;
+    (fp != 0 && sb.hdd_fingerprint != fp && !(legacy && sb.hdd_fingerprint == 0))
+        || (sb.hdd_capacity != hdd.capacity_bytes() && !(legacy && sb.hdd_capacity == 0))
 }
 
 fn refuse_foreign_journal(ssd: Arc<dyn CacheStore>, sb: &Superblock) -> io::Result<()> {
+    if sb.journal_size == 0 {
+        return Ok(());
+    }
+    check_journal_geometry(sb, ssd.capacity_bytes())?;
     let journal = WriteBackJournal::recover(
         ssd,
         sb.journal_offset,
@@ -143,10 +149,10 @@ fn drain_journal(
     sb_mgr: &SuperblockManager,
     mut sb: Superblock,
 ) -> io::Result<()> {
-    let journal_end = sb.journal_offset.saturating_add(sb.journal_size);
-    if sb.journal_size == 0 || sb.block_size < 4096 || journal_end > ssd.capacity_bytes() {
+    if sb.journal_size == 0 {
         return Ok(());
     }
+    check_journal_geometry(&sb, ssd.capacity_bytes())?;
     let journal = WriteBackJournal::recover(
         ssd,
         sb.journal_offset,
@@ -161,7 +167,15 @@ fn drain_journal(
     // These writes are not tracked per region, so forget the read-cache index before the first one.
     sb.clear_index();
     sb_mgr.write(&mut sb)?;
+    let cap = hdd.capacity_bytes();
     while let Some(batch) = journal.peek_batch(1024 * 1024)? {
+        if batch
+            .items
+            .iter()
+            .any(|it| it.hdd_offset.checked_add(it.data.len() as u64).map_or(true, |e| e > cap))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "journal record beyond disk capacity"));
+        }
         for (off, data) in &coalesce_batch(&batch.items) {
             hdd.write_at(*off, data)?;
         }
@@ -434,6 +448,9 @@ pub struct CacheEngine {
     index_mutations: AtomicU64,
     /// `RegionTracker::hdd_writes` at the last checkpoint, to skip flushing an idle HDD.
     checkpointed_hdd_writes: AtomicU64,
+    /// Held shared by every write/UNMAP into the lower tiers and exclusively by mode switches and
+    /// cache resets, so no journal append can slip between their final drain and the switch.
+    mode_lock: RwLock<()>,
     hdd_needs_flush: AtomicBool,
     cached_hdd_state: Mutex<(u64, u64)>,
     external_state_token: AtomicU64,
@@ -489,6 +506,48 @@ fn now_unix_ns() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
+/// `true` if the persisted layout fields equal the layout this build computes for the store.
+/// A superblock is trusted for its offsets only then (its CRC is not an authentication code).
+fn geometry_matches(a: &Superblock, e: &Superblock) -> bool {
+    a.block_size == e.block_size
+        && a.total_read_slots == e.total_read_slots
+        && a.sketch_offset == e.sketch_offset
+        && a.sketch_size == e.sketch_size
+        && a.index_offset == e.index_offset
+        && a.index_size == e.index_size
+        && a.journal_offset == e.journal_offset
+        && a.journal_size == e.journal_size
+        && a.read_pool_offset == e.read_pool_offset
+        && a.read_pool_size == e.read_pool_size
+        && a.store_capacity == e.store_capacity
+}
+
+/// Bounds check of the journal region of a loaded (possibly foreign or older) superblock before
+/// its journal is recovered and replayed.
+fn check_journal_geometry(sb: &Superblock, ssd_cap: u64) -> io::Result<()> {
+    if journal_geometry_sane(sb, ssd_cap) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache superblock has an invalid journal geometry; refusing to start",
+        ))
+    }
+}
+
+fn journal_geometry_sane(sb: &Superblock, ssd_cap: u64) -> bool {
+    let bs = sb.block_size as u64;
+    if sb.journal_size == 0 {
+        return true;
+    }
+    (4096..=1024 * 1024).contains(&bs)
+        && bs.is_power_of_two()
+        && sb.journal_offset % 4096 == 0
+        && sb.journal_size % 4096 == 0
+        && sb.journal_offset >= 4096
+        && sb.journal_offset.checked_add(sb.journal_size).is_some_and(|e| e <= ssd_cap)
+}
+
 impl CacheEngine {
     pub fn new(
         hdd: Arc<dyn BlockDevice>,
@@ -511,6 +570,9 @@ impl CacheEngine {
         // The store is reformatted when it belongs to another target HDD, has a legacy v1 superblock (no
         // index region), or when the block or cache size changed. Pending write-back data is never lost:
         // it is written to its HDD first, or the start fails if that is a different disk.
+        // Its offsets are trusted only if they equal the layout this build computes: the superblock CRC
+        // is not an authentication code.
+        let expected = Superblock::layout(ssd_cap, block_size as u32, 12, sketch_bytes);
         let loaded = match loaded {
             Some(old) if belongs_to_other_hdd(&old, hdd.as_ref()) => {
                 refuse_foreign_journal(ssd.clone(), &old)?;
@@ -519,7 +581,8 @@ impl CacheEngine {
             Some(old)
                 if old.version == SB_VERSION_V1
                     || old.block_size as u64 != block_size
-                    || old.store_capacity != ssd_cap =>
+                    || old.store_capacity != ssd_cap
+                    || !expected.as_ref().is_some_and(|e| geometry_matches(&old, e)) =>
             {
                 drain_journal(ssd.clone(), hdd.as_ref(), &sb_mgr, old)?;
                 None
@@ -531,11 +594,7 @@ impl CacheEngine {
 
         let mut crash_dropped_blocks = 0usize;
         let (mut sb, was_clean_start, journal, sketch, read_cache, was_index_reloaded, index_reload_reason) = match loaded {
-            Some(old)
-                if old.version == SB_VERSION
-                    && old.block_size as u64 == block_size
-                    && old.store_capacity == ssd_cap =>
-            {
+            Some(old) => {
                 let clean = (old.flags & FLAG_CLEAN_SHUTDOWN) != 0;
                 // Also saved with every checkpoint; its own CRC rejects a copy torn by a power loss.
                 let sketch = if old.sketch_size <= MAX_SKETCH_BYTES {
@@ -568,7 +627,12 @@ impl CacheEngine {
                 let hdd_unchanged = old.hdd_state_hash != 0 && old.hdd_state_hash == cur_hdd_state;
                 let ext_token_ok = cfg.external_state_token == old.external_state_token;
                 let journal_dirty = journal.has_dirty();
-                let reject_reason = if !index_valid || old.index_entries == 0 || old.index_active_slot > 1 || old.index_size < 8192 {
+                let reject_reason = if !index_valid
+                    || old.index_entries == 0
+                    || old.index_entries > old.total_read_slots
+                    || old.index_active_slot > 1
+                    || old.index_size < 8192
+                {
                     Some(IndexReloadReason::NoPersistedIndex)
                 } else if journal_dirty && !tracked {
                     // With region tracking, pending records are simply overlays on top of cached blocks
@@ -645,8 +709,8 @@ impl CacheEngine {
                     }
                 }
             }
-            _ => {
-                let fresh = Superblock::layout(ssd_cap, block_size as u32, 12, sketch_bytes)
+            None => {
+                let fresh = expected
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidInput, "cache store too small for layout")
                     })?;
@@ -837,6 +901,7 @@ impl CacheEngine {
             ckpt_lock: Mutex::new(()),
             index_mutations: AtomicU64::new(crash_dropped_blocks as u64),
             checkpointed_hdd_writes: AtomicU64::new(0),
+            mode_lock: RwLock::new(()),
             hdd_needs_flush: AtomicBool::new(false),
             cached_hdd_state: Mutex::new((0, cur_hdd_state)),
             external_state_token: AtomicU64::new(active_token),
@@ -2465,6 +2530,8 @@ impl CacheEngine {
         if offset.checked_add(data.len() as u64).map_or(true, |e| e > cap) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "write beyond disk capacity"));
         }
+        // Lock order: L1 gates (held by L1 callers) before `mode_lock`.
+        let _mode = self.mode_lock.read();
         let b0 = offset / self.block_size;
         let b1 = (offset + data.len() as u64 - 1) / self.block_size;
 
@@ -2592,10 +2659,12 @@ impl CacheEngine {
         // UNMAP never modifies the HDD, so persisted blocks stay consistent with it and need no mark.
 
         // UNMAP mutates the logical content: serialize with writes touching the same blocks.
+        // Lock order: L1 gates, then `mode_lock`.
         let bs = self.block_size;
         let gate_ranges: Vec<(u64, u64)> =
             valid.iter().map(|&(o, l)| (o / bs, (o + l - 1) / bs)).collect();
         let _gates = self.ram.as_ref().map(|l1| l1.lock_gates_ranges(&gate_ranges));
+        let _mode = self.mode_lock.read();
 
         // Discard pending dirty journal overlays first so the flusher skips writing freed blocks.
         let discarded = self.journal.discard_ranges(&valid);
@@ -2729,6 +2798,9 @@ impl CacheEngine {
         if _gates.is_some() {
             self.l1_drain_locked()?;
         }
+        // Exclude all writers into the lower tiers until the mode is switched: no write-back
+        // append may land after the final journal drain below.
+        let _mode = self.mode_lock.write();
         if mode == CacheMode::WriteThrough {
             self.flush_journal_all()?;
             self.flusher_ctx.paused.store(true, Ordering::Relaxed);
@@ -2753,6 +2825,9 @@ impl CacheEngine {
         // appended (and acknowledged) between the final drain and `reset_empty`.
         let _gates = self.ram.as_ref().map(|l1| l1.lock_gates(0, u64::MAX / 2));
         self.l1_drain_locked()?;
+        // Also without an L1: exclude writers into the lower tiers (journal appends) until the
+        // journal is reset.
+        let _mode = self.mode_lock.write();
         self.flush_journal_all()?;
         self.read_cache.clear();
         if let Some(l1) = self.ram.as_ref() {
@@ -2811,12 +2886,23 @@ impl CacheEngine {
         let trimmed = folder.trim().to_string();
         let source = self.rules.resolve_prewarm_source(&trimmed)?;
 
-        if self
-            .prewarm
-            .running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let try_claim = || {
+            self.prewarm
+                .running
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        };
+        let mut claimed = try_claim();
+        if !claimed && !self.prewarm.status.read().phase.is_active() {
+            // The previous job already published its final phase but its worker thread has
+            // not cleared `running` yet: wait for that thread, then claim again.
+            let prev = self.prewarm.worker.lock().take();
+            if let Some(prev) = prev {
+                let _ = prev.join();
+            }
+            claimed = try_claim();
+        }
+        if !claimed {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "a pre-warm is already in progress",
@@ -2948,21 +3034,35 @@ impl CacheEngine {
         match source {
             PrewarmSource::Virtual { extents } => {
                 // Collect unique non-excluded blocks, separating already-cached vs uncached.
+                // Candidates beyond a few times the budget cannot be selected anyway; the bound
+                // keeps a whole-disk extent from allocating one entry per disk block.
+                let candidate_cap = high_prio_cap.max(std_cap).saturating_mul(4).max(4096);
                 let mut uncached: Vec<(u64, bool, u8)> = Vec::new();
                 let mut seen: HashSet<u64> = HashSet::new();
-                for (start, len) in extents {
+                let mut visited = 0u64;
+                'extents: for (start, len) in extents {
                     if self.is_prewarm_cancelled() {
                         let mut st = self.prewarm.status.write();
                         st.phase = PrewarmPhase::Cancelled;
                         return 0;
                     }
-                    if len == 0 {
+                    if len == 0 || max_block == 0 {
                         continue;
                     }
                     let b0 = start / bs;
-                    let b1 = (start.saturating_add(len - 1)) / bs;
+                    let b1 = ((start.saturating_add(len - 1)) / bs).min(max_block - 1);
                     for b in b0..=b1 {
-                        if b >= max_block || !seen.insert(b) {
+                        visited += 1;
+                        if visited % 65_536 == 0 && self.is_prewarm_cancelled() {
+                            let mut st = self.prewarm.status.write();
+                            st.phase = PrewarmPhase::Cancelled;
+                            return 0;
+                        }
+                        if uncached.len() >= candidate_cap {
+                            capped_by_capacity = true;
+                            break 'extents;
+                        }
+                        if !seen.insert(b) {
                             continue;
                         }
                         let action = self.rules.action_for(b * bs, bs);
@@ -3056,7 +3156,8 @@ impl CacheEngine {
                     };
                     let mut file_blocks: Vec<(u64, bool)> = Vec::new();
                     let mut file_had_cached = false;
-                    for (vol_off, len) in extents {
+                    let mut visited = 0u64;
+                    'file: for (vol_off, len) in extents {
                         if len == 0 {
                             continue;
                         }
@@ -3066,6 +3167,15 @@ impl CacheEngine {
                         for b in b0..=b1 {
                             if b >= max_block {
                                 break;
+                            }
+                            visited += 1;
+                            if visited % 65_536 == 0 && self.is_prewarm_cancelled() {
+                                break 'file;
+                            }
+                            // One block over the budget is enough to tell an oversized file;
+                            // collecting more only costs memory.
+                            if file_blocks.len() > remaining {
+                                break 'file;
                             }
                             let action = self.rules.action_for(b * bs, bs);
                             if action == RuleAction::Exclude {

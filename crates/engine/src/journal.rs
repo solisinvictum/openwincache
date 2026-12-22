@@ -379,6 +379,7 @@ impl WriteBackJournal {
                 }
                 let rb = rec_bytes as u64;
                 if len == 0
+                    || hdd_off.checked_add(len as u64).is_none()
                     || rb % REC_ALIGN != 0
                     || (HDR_LEN as u64 + len as u64) > rb
                     || rb != align_rec(HDR_LEN + len as usize) as u64
