@@ -437,6 +437,8 @@ pub struct CacheEngine {
     crash_dropped_blocks: usize,
     checksum_rejects: AtomicU64,
     shut_down: AtomicBool,
+    /// Outcome of the first `shutdown()` call (returned to every later caller).
+    shutdown_outcome: Mutex<Option<Result<(), (io::ErrorKind, String)>>>,
     pub iscsi_sessions: AtomicUsize,
 }
 
@@ -819,6 +821,7 @@ impl CacheEngine {
             crash_dropped_blocks,
             checksum_rejects: AtomicU64::new(0),
             shut_down: AtomicBool::new(false),
+            shutdown_outcome: Mutex::new(None),
             iscsi_sessions: AtomicUsize::new(0),
             ram,
             ram_defer_latency: latency,
@@ -1640,16 +1643,16 @@ impl CacheEngine {
                         miss_rules[k] = self.rules.action_for((b + k as u64) * bs, bs);
                         miss_cache[k] = should_cache_read(stream, miss_freqs[k], policy, miss_rules[k]);
                     }
+                    // Per-block overlay state sampled before the HDD read (one journal lock): a
+                    // dirty block elsewhere in the request must not stop clean blocks from being
+                    // read whole and handed to the promoter.
+                    let mut miss_dirty = [false; MAX_COALESCE_BLOCKS];
+                    self.journal.blocks_with_overlay(b, &mut miss_dirty[..miss_len]);
                     let last_k = miss_len - 1;
                     let run_end = ((b + miss_len as u64) * bs).min(hdd_cap);
-                    let extend_head = copy_start > run_start
-                        && miss_cache[0]
-                        && overlays.is_empty()
-                        && !self.journal.block_has_overlay(b);
-                    let extend_tail = copy_end < run_end
-                        && miss_cache[last_k]
-                        && overlays.is_empty()
-                        && !self.journal.block_has_overlay(b + last_k as u64);
+                    let extend_head = copy_start > run_start && miss_cache[0] && !miss_dirty[0];
+                    let extend_tail =
+                        copy_end < run_end && miss_cache[last_k] && !miss_dirty[last_k];
                     let read_start = if extend_head { run_start } else { copy_start };
                     let read_end = if extend_tail { run_end } else { copy_end };
                     let read_n = (read_end - read_start) as usize;
@@ -1679,7 +1682,7 @@ impl CacheEngine {
                             if block_start >= read_start
                                 && block_start + valid_len as u64 <= read_end
                                 && self.version_of(bk) == miss_vers[k]
-                                && overlays.is_empty()
+                                && !miss_dirty[k]
                             {
                                 match self.pool.try_acquire() {
                                     Some(mut pbuf) => {
@@ -1796,7 +1799,14 @@ impl CacheEngine {
 
         // Partial-block miss that will be promoted: read the whole block once and hand it to the
         // promoter, instead of a small read now plus a second 64 KiB seek in the promo worker.
-        if cache_it && clean_before && (copy_start != block_start || n != valid_len) {
+        // Skipped when the promotion could not be queued anyway (block already in flight or queue
+        // full): then the larger read would be wasted.
+        if cache_it
+            && clean_before
+            && (copy_start != block_start || n != valid_len)
+            && self.promo_pending.load(Ordering::Relaxed) < PROMO_QUEUE_CAP
+            && !self.promo_inflight.lock().contains(&b)
+        {
             if let Some(mut pbuf) = self.pool.try_acquire() {
                 let io_t = Instant::now();
                 self.hdd.read_at(block_start, &mut pbuf[..valid_len])?;
@@ -3200,9 +3210,19 @@ impl CacheEngine {
     /// `flush_budget`. The rest stays in the SSD journal and is replayed on the next start, so the HDD
     /// must stay offline until then.
     pub fn shutdown_within(&self, flush_budget: Option<Duration>) -> io::Result<()> {
-        if self.shut_down.swap(true, Ordering::SeqCst) {
-            return Ok(());
+        // Serializes callers: a concurrent or later caller waits for the first one and gets its
+        // outcome, so a failed shutdown is never reported as success.
+        let mut outcome = self.shutdown_outcome.lock();
+        if let Some(r) = outcome.as_ref() {
+            return r.clone().map_err(|(kind, msg)| io::Error::new(kind, msg));
         }
+        let r = self.shutdown_inner(flush_budget);
+        *outcome = Some(r.as_ref().map(|_| ()).map_err(|e| (e.kind(), e.to_string())));
+        r
+    }
+
+    fn shutdown_inner(&self, flush_budget: Option<Duration>) -> io::Result<()> {
+        self.shut_down.store(true, Ordering::SeqCst);
         {
             let mut stop = self.ckpt_wake.0.lock();
             *stop = true;
@@ -3228,6 +3248,11 @@ impl CacheEngine {
         }
         match flush_budget {
             Some(budget) => {
+                // Deferred writes live only in RAM: they must reach the journal (or the HDD) in full.
+                if let Some(l1) = self.ram.as_ref().filter(|l1| l1.defer_enabled()) {
+                    let _gates = l1.lock_gates(0, u64::MAX / 2);
+                    self.l1_drain_locked()?;
+                }
                 self.flusher_ctx.flush_within(budget)?;
                 self.flush_hdd_cache()?;
             }
