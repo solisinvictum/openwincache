@@ -630,7 +630,8 @@ impl WriteBackJournal {
     }
 
     /// HDD extents (4 KiB aligned `(start, end)`, unsorted) of dirty overlays, grouped into the
-    /// batches `peek_batch(max_bytes)` would form; at most `max_segments` segments in total.
+    /// batches `peek_batch(max_bytes)` would form; visits at most about `max_segments` overlays
+    /// plus segments in total.
     /// Metadata only, no SSD reads: input of the drain-time estimate. A large dirty set is sampled
     /// in `DRAIN_SAMPLE_WINDOWS` windows spread evenly over its sequence range (oldest first), so a
     /// regime change inside the dirty set (dense data followed by a sparse burst) is represented
@@ -657,14 +658,20 @@ impl WriteBackJournal {
                     out.push(std::mem::take(&mut cur));
                     total = 0;
                 }
+                next_from = seq + 1;
+                // Every visited overlay costs budget, also one emptied by UNMAP: the bound limits
+                // the time the read lock is held on the write path, not only the output size.
+                seen += 1;
                 for seg in &ov.segments {
+                    if seen > per_window {
+                        break;
+                    }
                     let start = seg.hdd_offset / 4096 * 4096;
                     let end = (seg.hdd_offset + seg.len as u64).div_ceil(4096) * 4096;
                     cur.push((start, end));
                     total += seg.len as usize;
+                    seen += 1;
                 }
-                next_from = seq + 1;
-                seen += ov.segments.len();
                 if seen >= per_window {
                     break;
                 }
