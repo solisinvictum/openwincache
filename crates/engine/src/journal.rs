@@ -629,6 +629,56 @@ impl WriteBackJournal {
         Ok(out)
     }
 
+    /// HDD extents (4 KiB aligned `(start, end)`, unsorted) of dirty overlays, grouped into the
+    /// batches `peek_batch(max_bytes)` would form; at most `max_segments` segments in total.
+    /// Metadata only, no SSD reads: input of the drain-time estimate. A large dirty set is sampled
+    /// in `DRAIN_SAMPLE_WINDOWS` windows spread evenly over its sequence range (oldest first), so a
+    /// regime change inside the dirty set (dense data followed by a sparse burst) is represented
+    /// instead of pricing every dirty run like the oldest ones.
+    pub fn sample_drain_extents(&self, max_bytes: usize, max_segments: usize) -> Vec<Vec<(u64, u64)>> {
+        const DRAIN_SAMPLE_WINDOWS: u64 = 4;
+        let s = self.state.read();
+        let mut out: Vec<Vec<(u64, u64)>> = Vec::new();
+        let (Some((&first, _)), Some((&last, _))) = (s.overlays.first_key_value(), s.overlays.last_key_value())
+        else {
+            return out;
+        };
+        let per_window = (max_segments / DRAIN_SAMPLE_WINDOWS as usize).max(1);
+        let mut next_from = first;
+        for w in 0..DRAIN_SAMPLE_WINDOWS {
+            // A small dirty set is consumed by the first window; later windows then start past it.
+            let from = (first + (last - first) / DRAIN_SAMPLE_WINDOWS * w).max(next_from);
+            let mut cur: Vec<(u64, u64)> = Vec::new();
+            let mut total = 0usize;
+            let mut seen = 0usize;
+            for (&seq, ov) in s.overlays.range(from..) {
+                let ov_bytes: usize = ov.segments.iter().map(|seg| seg.len as usize).sum();
+                if !cur.is_empty() && ov_bytes > 0 && total + ov_bytes > max_bytes {
+                    out.push(std::mem::take(&mut cur));
+                    total = 0;
+                }
+                for seg in &ov.segments {
+                    let start = seg.hdd_offset / 4096 * 4096;
+                    let end = (seg.hdd_offset + seg.len as u64).div_ceil(4096) * 4096;
+                    cur.push((start, end));
+                    total += seg.len as usize;
+                }
+                next_from = seq + 1;
+                seen += ov.segments.len();
+                if seen >= per_window {
+                    break;
+                }
+            }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            if next_from > last {
+                break;
+            }
+        }
+        out
+    }
+
     /// Takes up to `max_bytes` of the oldest overlays (at least one) with their live data.
     /// Fully discarded overlays are advanced past with zero SSD reads so the flusher can
     /// reclaim their journal ring space without writing to the HDD.
@@ -636,38 +686,6 @@ impl WriteBackJournal {
     /// Releases `state` read lock BEFORE reading from the SSD so foreground `append()` calls
     /// never block behind flusher SSD I/O, and coalesces adjacent ring segments into large
     /// 4 KiB-aligned sequential SSD reads.
-    /// HDD extents (4 KiB aligned `(start, end)`, unsorted) of the oldest dirty overlays, grouped
-    /// into the batches `peek_batch(max_bytes)` would return one after another; stops after
-    /// `max_segments` segments. Metadata only, no SSD reads: input of the drain-time estimate.
-    pub fn sample_drain_extents(&self, max_bytes: usize, max_segments: usize) -> Vec<Vec<(u64, u64)>> {
-        let s = self.state.read();
-        let mut out: Vec<Vec<(u64, u64)>> = Vec::new();
-        let mut cur: Vec<(u64, u64)> = Vec::new();
-        let mut total = 0usize;
-        let mut seen = 0usize;
-        for ov in s.overlays.values() {
-            let ov_bytes: usize = ov.segments.iter().map(|seg| seg.len as usize).sum();
-            if !cur.is_empty() && ov_bytes > 0 && total + ov_bytes > max_bytes {
-                out.push(std::mem::take(&mut cur));
-                total = 0;
-            }
-            for seg in &ov.segments {
-                let start = seg.hdd_offset / 4096 * 4096;
-                let end = (seg.hdd_offset + seg.len as u64).div_ceil(4096) * 4096;
-                cur.push((start, end));
-                total += seg.len as usize;
-            }
-            seen += ov.segments.len();
-            if seen >= max_segments {
-                break;
-            }
-        }
-        if !cur.is_empty() {
-            out.push(cur);
-        }
-        out
-    }
-
     pub fn peek_batch(&self, max_bytes: usize) -> io::Result<Option<Batch>> {
         struct PendingSeg {
             seq: u64,
