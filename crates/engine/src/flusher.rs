@@ -130,6 +130,16 @@ pub const DRAIN_SEQ_BPS_INIT: u64 = 100_000_000;
 const DRAIN_SEEK_US_RANGE: (u64, u64) = (100, 100_000);
 const DRAIN_SEQ_BPS_RANGE: (u64, u64) = (5_000_000, 4_000_000_000);
 
+/// Starting point of the drain model from a persisted calibration: each value is taken only if it
+/// lies inside the range the calibration itself can produce, otherwise (0 = never calibrated,
+/// corrupt or foreign value) the conservative initial value is used.
+pub fn restore_drain_model(seek_us: u64, seq_bps: u64) -> (u64, u64) {
+    let in_range = |v: u64, r: (u64, u64)| v >= r.0 && v <= r.1;
+    let seek = if in_range(seek_us, DRAIN_SEEK_US_RANGE) { seek_us } else { DRAIN_SEEK_US_INIT };
+    let bps = if in_range(seq_bps, DRAIN_SEQ_BPS_RANGE) { seq_bps } else { DRAIN_SEQ_BPS_INIT };
+    (seek, bps)
+}
+
 /// Estimated microseconds to write `bytes` spread over `runs` separate extents to the HDD.
 pub fn estimate_drain_us(bytes: u64, runs: u64, seek_us: u64, seq_bps: u64) -> u64 {
     let transfer_us = (bytes as u128 * 1_000_000 / seq_bps.max(DRAIN_SEQ_BPS_RANGE.0) as u128) as u64;
@@ -370,6 +380,9 @@ impl FlusherContext {
             let mut sb = self.sb_state.lock();
             sb.flushed_seq = comp.flushed_seq;
             sb.journal_head = comp.head_l;
+            // Persist the drain calibration so a restart does not fall back to the initial values.
+            sb.drain_seek_us = self.drain_seek_us.load(Ordering::Relaxed);
+            sb.drain_seq_bps = self.drain_seq_bps.load(Ordering::Relaxed);
             self.sb_mgr.write(&mut sb)?;
         }
         let raw_hits = self.journal.complete(&batch, &comp);
@@ -688,6 +701,14 @@ mod tests {
         let (_, b) = calibrate_drain_model(seek, bps, 1, 16 << 20, 12_000 + 111_848);
         let want = (bps * 3 + 150_000_000) / 4;
         assert!(b.abs_diff(want) < 100_000, "bps {b} want ~{want}");
+    }
+
+    #[test]
+    fn restored_drain_model_rejects_implausible_values() {
+        assert_eq!(restore_drain_model(0, 0), (DRAIN_SEEK_US_INIT, DRAIN_SEQ_BPS_INIT));
+        assert_eq!(restore_drain_model(2_700, 200_000_000), (2_700, 200_000_000));
+        assert_eq!(restore_drain_model(50, 200_000_000), (DRAIN_SEEK_US_INIT, 200_000_000));
+        assert_eq!(restore_drain_model(2_700, u64::MAX), (2_700, DRAIN_SEQ_BPS_INIT));
     }
 
     #[test]
