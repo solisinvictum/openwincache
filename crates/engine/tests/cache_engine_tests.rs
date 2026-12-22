@@ -836,6 +836,58 @@ fn partial_miss_on_block_with_dirty_overlay_is_not_promoted_from_stale_hdd() {
 }
 
 #[test]
+fn dirty_middle_block_does_not_cost_clean_edge_blocks_a_second_hdd_read() {
+    if defer_forced() {
+        return;
+    }
+    let (hdd, ssd) = mk_devs(8, 8, 0, 0, 0);
+    let mut img = pattern_hdd(&hdd, 8);
+    let mut policy = EnginePolicy::default();
+    policy.sequential_bypass = false;
+    policy.sequential_promotion_hits = 1;
+    policy.readahead_blocks = 0;
+    let eng = CacheEngine::new(
+        hdd.clone(),
+        ssd,
+        EngineConfig { cache_mode: CacheMode::WriteBack, policy, ..Default::default() },
+    )
+    .unwrap();
+    eng.pause_flusher(true);
+    // Block 2 is dirty (journal only); blocks 1 and 3 are clean and only partially requested.
+    let new = vec![0xEEu8; 4096];
+    eng.write(2 * 65536 + 8192, &new, false).unwrap();
+    img[2 * 65536 + 8192..2 * 65536 + 12288].copy_from_slice(&new);
+    let (start, end) = (65536 + 4096, 3 * 65536 + 32768);
+    let r0 = hdd.stats().reads();
+    let mut buf = vec![0u8; end - start];
+    eng.read(start as u64, &mut buf).unwrap();
+    assert_eq!(buf, img[start..end]);
+    wait_for_promos(&eng);
+    assert_eq!(hdd.stats().reads() - r0, 1, "edge blocks read whole once, no promo re-reads");
+    // The clean edge blocks are cached now: reading them again needs no HDD access.
+    let mut blk = vec![0u8; 65536];
+    for b in [1usize, 3] {
+        eng.read((b * 65536) as u64, &mut blk).unwrap();
+        assert_eq!(blk, img[b * 65536..(b + 1) * 65536]);
+    }
+    assert_eq!(hdd.stats().reads() - r0, 1, "edge blocks served from the cache");
+    eng.pause_flusher(false);
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn failed_shutdown_is_not_reported_as_success_on_a_second_call() {
+    let (hdd, ssd) = mk_devs(8, 8, 0, 0, 0);
+    pattern_hdd(&hdd, 8);
+    let eng = CacheEngine::new(hdd, ssd.clone(), EngineConfig::default()).unwrap();
+    let mut buf = vec![0u8; 65536];
+    eng.read(0, &mut buf).unwrap();
+    ssd.faults().fail_after_writes(0);
+    assert!(eng.shutdown().is_err(), "superblock write on a dead SSD must fail");
+    assert!(eng.shutdown().is_err(), "second call must repeat the failure, not report Ok");
+}
+
+#[test]
 fn clean_shutdown_when_buffer_empty_skips_redundant_hdd_flush_and_index_rewrite() {
     let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
     hdd.write_at(0, &[0x55u8; 65536]).unwrap();
