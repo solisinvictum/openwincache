@@ -228,6 +228,8 @@ const L1_FLUSH_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const L1_SPACE_WAIT: Duration = Duration::from_secs(1);
 /// Run length from which a sequential stream counts as a scan for L1 admission.
 const L1_SCAN_MIN_RUN: u64 = 256 * 1024;
+/// Largest merged-read scratch buffer kept per thread between requests.
+const L1_SPAN_SCRATCH_KEEP: usize = 4 * 1024 * 1024;
 
 thread_local! {
     /// Per-thread buffer for merged L1-miss reads (see `Engine::read_l1_miss_run`).
@@ -1130,7 +1132,7 @@ impl CacheEngine {
         let st = self.l1_seq.observe(offset, buf.len() as u64);
         let scan = st.is_sequential && st.run_bytes >= L1_SCAN_MIN_RUN;
         let nblk = (last - first + 1) as usize;
-        let mut hit_small = [false; 64];
+        let mut hit_small = [false; 512];
         let mut hit_vec;
         let hit: &mut [bool] = if nblk <= hit_small.len() {
             &mut hit_small[..nblk]
@@ -1145,7 +1147,6 @@ impl CacheEngine {
             let e = end.min((b + 1) * bs);
             let dst = &mut buf[(s - offset) as usize..(e - offset) as usize];
             if l1.try_read(b, (s - b * bs) as usize, dst) {
-                self.l2_note_l1_hit(b);
                 hit[i] = true;
                 hit_blocks += 1;
                 hit_bytes += e - s;
@@ -1178,11 +1179,23 @@ impl CacheEngine {
                 }
             }
             self.read_l1_miss_run(l1, epoch0, scan, offset, end, first + s as u64, first + e as u64, buf, &hit[s..=e])?;
+            // Hits re-read in a merged run were already counted (sketch, read_hits) by the lower
+            // read; only the RAM counters below still take them.
+            for h in &mut hit[s..=e] {
+                *h = false;
+            }
             i = e + 1;
+        }
+        let mut l1_only = 0u64;
+        for (i, &h) in hit.iter().enumerate() {
+            if h {
+                self.l2_note_l1_hit(first + i as u64);
+                l1_only += 1;
+            }
         }
         if hit_blocks > 0 {
             // L1 hits count as cache hits overall (hit rate), and separately in the RAM counters.
-            self.telemetry.read_hits.fetch_add(hit_blocks, Ordering::Relaxed);
+            self.telemetry.read_hits.fetch_add(l1_only, Ordering::Relaxed);
             l1.stats.hits.fetch_add(hit_blocks, Ordering::Relaxed);
             l1.stats.hit_bytes.fetch_add(hit_bytes, Ordering::Relaxed);
         }
@@ -1264,13 +1277,17 @@ impl CacheEngine {
         if merged {
             l1.stats.merged_reads.fetch_add(1, Ordering::Relaxed);
             let n = (end.min((rb1 + 1) * self.block_size) - offset.max(rb0 * self.block_size)) as usize;
-            return L1_SPAN_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                if scratch.len() < n {
-                    scratch.resize(n, 0);
-                }
-                self.read_l1_miss_region(l1, epoch0, scan, offset, end, rb0, rb1, buf, keep, &mut scratch[..n])
-            });
+            // Taken out of the cell for the call (a re-entrant read on this thread gets a fresh one),
+            // and not kept when large so one big request does not pin memory per worker thread.
+            let mut scratch = L1_SPAN_SCRATCH.with(|cell| cell.take());
+            if scratch.len() < n {
+                scratch.resize(n, 0);
+            }
+            let res = self.read_l1_miss_region(l1, epoch0, scan, offset, end, rb0, rb1, buf, keep, &mut scratch[..n]);
+            if scratch.len() <= L1_SPAN_SCRATCH_KEEP {
+                L1_SPAN_SCRATCH.with(|cell| cell.replace(scratch));
+            }
+            return res;
         }
         self.read_l1_miss_region(l1, epoch0, scan, offset, end, rb0, rb1, buf, keep, &mut [])
     }
@@ -1295,7 +1312,12 @@ impl CacheEngine {
         let bs = self.block_size;
         let s = offset.max(rb0 * bs);
         let e = end.min((rb1 + 1) * bs);
-        let use_scratch = !scratch.is_empty();
+        // Kept blocks hold L1 data in `buf` that the lower read must not overwrite.
+        let use_scratch = keep.iter().any(|&k| k);
+        debug_assert_eq!(use_scratch, !scratch.is_empty(), "merged run needs a scratch buffer");
+        if use_scratch && scratch.len() < (e - s) as usize {
+            return Err(io::Error::other("merged L1 miss run without scratch buffer"));
+        }
         // Versions must be sampled before the lower read starts (overlay snapshot included).
         let vers: Vec<u64> = (rb0..=rb1).map(|b| self.version_of(b)).collect();
         // Deferred (dirty) sectors are newer than the lower tiers: capture them before the lower
@@ -3262,6 +3284,10 @@ impl CacheEngine {
                 padded[..sk_bytes.len()].copy_from_slice(&sk_bytes);
                 self.ssd.write_at(self.sketch_offset, &padded)?;
                 need_ssd_flush = true;
+            } else {
+                eprintln!(
+                    "openwincache: frequency sketch ({aligned} B) larger than its superblock region, not persisted"
+                );
             }
         }
 
@@ -3273,6 +3299,7 @@ impl CacheEngine {
             let ns = if sb.index_active_slot == 0 { 1 } else { 0 };
             let reuse = if !self.index_dirty.load(Ordering::Acquire)
                 && (sb.index_flags & IDX_FLAG_VALID) != 0
+                && (sb.index_flags & IDX_FLAG_CRASH_SAFE) != 0
                 && sb.index_active_slot <= 1
                 && sb.index_entries == resident_now as u64
                 && resident_now > 0
