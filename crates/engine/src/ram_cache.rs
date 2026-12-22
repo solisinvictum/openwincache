@@ -712,7 +712,9 @@ impl RamCache {
         self.fill_ex(block, off, data, epoch0, false, still_current)
     }
 
-    /// [`Self::fill`] with scan admission: with `scan` set, a block that is not resident yet only
+    /// [`Self::fill`] with scan admission. Returns "accepted" (no fence rejected it), not "sectors
+    /// were copied". `still_current` runs under the shard write lock and must not call back into
+    /// this cache (the lock is not reentrant); it may only check versions. With `scan` set, a block that is not resident yet only
     /// gets a slot if one is free or an old enough clean slot can be evicted (see
     /// `SCAN_EVICT_AGE_SECS`); otherwise the fill is skipped (counted in `scan_skips`).
     pub fn fill_ex(
@@ -1029,7 +1031,9 @@ impl RamCache {
     }
 
     /// Copy of the dirty sectors of `block` (`mask`, whole-block image) for readers that go to the
-    /// lower tiers (invariant 8).
+    /// lower tiers (invariant 8). The `dirty_total == 0` fast path is not a fence: call it after
+    /// sampling the block version and before the lower read (a concurrent deferred write is then
+    /// either seen here or rejects the fill via the version check).
     pub fn dirty_overlay(&self, block: u64) -> Option<(u16, Vec<u8>)> {
         if self.dirty_total.load(Ordering::SeqCst) == 0 {
             return None;
