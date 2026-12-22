@@ -535,6 +535,19 @@ impl WriteBackJournal {
         self.state.read().by_block.get(&block).is_some_and(|v| !v.is_empty())
     }
 
+    /// Batch form of [`Self::block_has_overlay`] for the blocks `first..first + out.len()`, taken
+    /// under a single lock so all entries describe the same journal state.
+    pub fn blocks_with_overlay(&self, first: u64, out: &mut [bool]) {
+        if !self.has_overlays.load(Ordering::Acquire) {
+            out.fill(false);
+            return;
+        }
+        let s = self.state.read();
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = s.by_block.get(&(first + k as u64)).is_some_and(|v| !v.is_empty());
+        }
+    }
+
     /// Overlays intersecting `[start, start+len)` in sequence order, clipped, with data read from the
     /// SSD. Marks the overlays as read-after-write (promotion filter).
     pub fn snapshot_overlays(&self, start: u64, len: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
