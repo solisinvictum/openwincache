@@ -1,5 +1,6 @@
 //! Loopback iSCSI target (RFC 3720 + SCSI SBC-3/SPC-4) and built-in test initiator.
 
+pub mod chap;
 pub mod initiator;
 pub mod pdu;
 pub mod scsi;

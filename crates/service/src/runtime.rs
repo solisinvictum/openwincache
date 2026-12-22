@@ -13,6 +13,7 @@ use openwincache_engine::backend::windows_disk::{
 };
 use openwincache_engine::engine::store_has_dirty_journal;
 use openwincache_engine::iscsi::{IscsiTargetServer, DEFAULT_TARGET_IQN};
+use openwincache_engine::iscsi::target::ChapConfig;
 use openwincache_engine::rules::{poll_usn_journal, UsnState};
 use openwincache_engine::{BlockDevice, CacheEngine, CacheStore, EngineConfig};
 use openwincache_protocol::{
@@ -49,6 +50,15 @@ impl Default for SandboxDefaults {
             port: DEFAULT_ISCSI_PORT,
         }
     }
+}
+
+/// Random CHAP secret for one service start: 14 printable bytes (the MS initiator requires
+/// 12..16 bytes for the CHAP password).
+fn chap_secret() -> Vec<u8> {
+    use rand::Rng;
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::thread_rng();
+    (0..14).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())]).collect()
 }
 
 struct RunningInstance {
@@ -835,10 +845,13 @@ impl ServiceRuntime {
                 scm::register_engine_for_power(Some(engine.clone()));
             }
 
-            let target = IscsiTargetServer::start(
+            let chap = ChapConfig { username: "owc".to_string(), secret: chap_secret() };
+            let chap_creds = msiscsi::ChapCreds { username: chap.username.clone(), password: chap.secret.clone() };
+            let target = IscsiTargetServer::start_with_chap(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
                 DEFAULT_TARGET_IQN,
                 engine.clone(),
+                Some(chap),
             )?;
             let actual_addr = target.local_addr();
 
@@ -853,6 +866,7 @@ impl ServiceRuntime {
                     DEFAULT_TARGET_IQN,
                     "127.0.0.1",
                     actual_addr.port(),
+                    Some(&chap_creds),
                 )?;
                 Some((api, sid))
             } else {

@@ -241,6 +241,70 @@ fn write_back_three_tier_flush_and_write_to_read_promotion() {
 }
 
 #[test]
+fn block_size_change_drains_dirty_journal_before_reformat() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
+    let (hdd, ssd) = mk_devs(8, 4, 0, 0, 0);
+    let cfg = |kb: u32| EngineConfig {
+        cache_mode: CacheMode::WriteBack,
+        fg_idle_gap: Duration::from_secs(60),
+        policy: EnginePolicy { block_size_kb: kb, ..Default::default() },
+        ..Default::default()
+    };
+    let eng = CacheEngine::new(hdd.clone(), ssd.clone(), cfg(16)).unwrap();
+    eng.pause_flusher(true);
+    eng.write(65536, &vec![0x5Au8; 32768], true).unwrap();
+    drop(eng);
+    assert!(openwincache_engine::engine::store_has_dirty_journal(ssd.clone()).unwrap());
+    let mut before = vec![0u8; 32768];
+    hdd.read_at(65536, &mut before).unwrap();
+    assert_ne!(before, vec![0x5Au8; 32768], "data must still be only in the journal");
+
+    // Reopen with another block size: the old journal is replayed before the reformat.
+    let eng = CacheEngine::new(hdd.clone(), ssd.clone(), cfg(64)).unwrap();
+    let mut after = vec![0u8; 32768];
+    hdd.read_at(65536, &mut after).unwrap();
+    assert_eq!(after, vec![0x5Au8; 32768], "acknowledged write-back data lost on layout change");
+    eng.shutdown().unwrap();
+}
+
+#[test]
+fn zeroed_hdd_fingerprint_is_no_wildcard_for_dirty_replay() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
+    let (hdd_a, ssd) = mk_devs(8, 2, 0, 0, 0);
+    hdd_a.set_fingerprint(0xAAAA_1111);
+    let eng = CacheEngine::new(
+        hdd_a.clone(),
+        ssd.clone(),
+        EngineConfig { cache_mode: CacheMode::WriteBack, fg_idle_gap: Duration::from_secs(60), ..Default::default() },
+    )
+    .unwrap();
+    eng.pause_flusher(true);
+    eng.write(0, &vec![0xABu8; 65536], true).unwrap();
+    drop(eng);
+    // Same capacity, but this disk reports no fingerprint: no replay of disk A's journal.
+    let hdd_b = VirtualDisk::new_shared(VirtualDiskConfig {
+        capacity_bytes: 8 * 1024 * 1024,
+        sector_size: 512,
+        backing: Backing::Memory,
+        ..Default::default()
+    })
+    .unwrap();
+    hdd_b.set_fingerprint(0);
+    assert!(CacheEngine::new(
+        hdd_b.clone(),
+        ssd.clone(),
+        EngineConfig { cache_mode: CacheMode::WriteBack, ..Default::default() },
+    )
+    .is_err());
+}
+
+#[test]
 fn hdd_fingerprint_mismatch_refuses_dirty_replay_but_allows_clean_reformat() {
     if defer_forced() {
         eprintln!("skipped: deferred writes forced on");

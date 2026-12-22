@@ -6,6 +6,11 @@ use openwincache_protocol::CacheMode;
 pub const STATUS_GOOD: u8 = 0x00;
 pub const STATUS_CHECK_CONDITION: u8 = 0x02;
 
+/// Largest READ/WRITE transfer accepted from a CDB. Matches the 1 MiB maximum transfer length
+/// advertised in VPD 0xB0 and the negotiated MaxBurstLength ceiling, so no single command can
+/// force an unbounded allocation before any data has been transferred.
+pub const MAX_TRANSFER: usize = 1024 * 1024;
+
 pub enum ScsiAction {
     None,
     Read { offset: u64, len: usize },
@@ -23,7 +28,7 @@ impl ScsiResult {
     fn good(data_in: Vec<u8>) -> Self {
         ScsiResult { status: STATUS_GOOD, data_in, sense: Vec::new() }
     }
-    fn check(key: u8, asc: u8, ascq: u8) -> Self {
+    pub fn check(key: u8, asc: u8, ascq: u8) -> Self {
         let mut s = vec![0u8; 18];
         s[0] = 0x70; // fixed format, current error
         s[2] = key;
@@ -46,44 +51,48 @@ fn u64_be(b: &[u8]) -> u64 {
 
 /// Inspects a CDB to determine if a SCSI READ or WRITE data transfer is required before completion.
 pub fn parse_transfer(cdb: &[u8; 16], sector_size: u64) -> ScsiAction {
+    // Checked arithmetic: an out-of-range LBA or block count saturates instead of wrapping, so
+    // the capacity check below can never be bypassed by a wraparound.
+    let offset_of = |lba: u64| lba.checked_mul(sector_size).unwrap_or(u64::MAX);
+    let len_of = |blocks: usize| blocks.checked_mul(sector_size as usize).unwrap_or(usize::MAX);
     match cdb[0] {
         0x08 => {
             // READ(6)
             let lba = (((cdb[1] & 0x1F) as u64) << 16) | ((cdb[2] as u64) << 8) | cdb[3] as u64;
             let blocks = if cdb[4] == 0 { 256 } else { cdb[4] as usize };
-            ScsiAction::Read { offset: lba * sector_size, len: blocks * sector_size as usize }
+            ScsiAction::Read { offset: offset_of(lba), len: len_of(blocks) }
         }
         0x28 => {
             // READ(10)
             let lba = u32_be(&cdb[2..6]) as u64;
             let blocks = u16_be(&cdb[7..9]) as usize;
-            ScsiAction::Read { offset: lba * sector_size, len: blocks * sector_size as usize }
+            ScsiAction::Read { offset: offset_of(lba), len: len_of(blocks) }
         }
         0x88 => {
             // READ(16)
             let lba = u64_be(&cdb[2..10]);
             let blocks = u32_be(&cdb[10..14]) as usize;
-            ScsiAction::Read { offset: lba * sector_size, len: blocks * sector_size as usize }
+            ScsiAction::Read { offset: offset_of(lba), len: len_of(blocks) }
         }
         0x0A => {
             // WRITE(6)
             let lba = (((cdb[1] & 0x1F) as u64) << 16) | ((cdb[2] as u64) << 8) | cdb[3] as u64;
             let blocks = if cdb[4] == 0 { 256 } else { cdb[4] as usize };
-            ScsiAction::Write { offset: lba * sector_size, len: blocks * sector_size as usize, fua: false }
+            ScsiAction::Write { offset: offset_of(lba), len: len_of(blocks), fua: false }
         }
         0x2A => {
             // WRITE(10)
             let lba = u32_be(&cdb[2..6]) as u64;
             let blocks = u16_be(&cdb[7..9]) as usize;
             let fua = (cdb[1] & 0x08) != 0;
-            ScsiAction::Write { offset: lba * sector_size, len: blocks * sector_size as usize, fua }
+            ScsiAction::Write { offset: offset_of(lba), len: len_of(blocks), fua }
         }
         0x8A => {
             // WRITE(16)
             let lba = u64_be(&cdb[2..10]);
             let blocks = u32_be(&cdb[10..14]) as usize;
             let fua = (cdb[1] & 0x08) != 0;
-            ScsiAction::Write { offset: lba * sector_size, len: blocks * sector_size as usize, fua }
+            ScsiAction::Write { offset: offset_of(lba), len: len_of(blocks), fua }
         }
         0x42 => {
             // UNMAP (SBC-3): parameter list length is big-endian u16 in CDB bytes 7..9
@@ -234,7 +243,10 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
         }
         0x08 | 0x28 | 0x88 => match parse_transfer(cdb, sector) {
             ScsiAction::Read { offset, len } => {
-                if offset + len as u64 > engine.hdd_capacity() {
+                if len > MAX_TRANSFER {
+                    return ScsiResult::check(0x05, 0x24, 0x00); // INVALID FIELD IN CDB
+                }
+                if offset.checked_add(len as u64).is_none_or(|end| end > engine.hdd_capacity()) {
                     return ScsiResult::check(0x05, 0x21, 0x00); // LBA OUT OF RANGE
                 }
                 let mut buf = vec![0u8; len];
@@ -247,7 +259,10 @@ pub fn execute(engine: &CacheEngine, lun: u64, cdb: &[u8; 16], write_data: &[u8]
         },
         0x0A | 0x2A | 0x8A => match parse_transfer(cdb, sector) {
             ScsiAction::Write { offset, len, fua } => {
-                if offset + len as u64 > engine.hdd_capacity() {
+                if len > MAX_TRANSFER {
+                    return ScsiResult::check(0x05, 0x24, 0x00);
+                }
+                if offset.checked_add(len as u64).is_none_or(|end| end > engine.hdd_capacity()) {
                     return ScsiResult::check(0x05, 0x21, 0x00);
                 }
                 if write_data.len() != len {

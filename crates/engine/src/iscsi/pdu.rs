@@ -159,6 +159,12 @@ impl Pdu {
     /// header and payload into two packets under `TCP_NODELAY`).
     pub fn write_with_data_to<W: Write>(&mut self, data: &[u8], w: &mut W) -> io::Result<()> {
         let dlen = data.len();
+        if dlen > 0x00FF_FFFF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("iSCSI data segment of {dlen} bytes exceeds the 24-bit BHS field"),
+            ));
+        }
         self.bhs[4] = 0; // no AHS
         self.bhs[5] = ((dlen >> 16) & 0xFF) as u8;
         self.bhs[6] = ((dlen >> 8) & 0xFF) as u8;
