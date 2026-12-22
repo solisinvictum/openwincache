@@ -517,6 +517,9 @@ pub struct RamCacheStatus {
     /// L1-miss runs merged across L1-hit gaps into one lower read (scattered hit patterns).
     #[serde(default)]
     pub merged_reads: u64,
+    /// Fills of sequential streams skipped by the L1 scan admission.
+    #[serde(default)]
+    pub scan_skips: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

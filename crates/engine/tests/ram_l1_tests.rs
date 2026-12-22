@@ -425,3 +425,28 @@ fn scattered_l1_hits_merge_into_one_lower_read() {
     }
     eng.shutdown().unwrap();
 }
+
+/// Scan admission: a cyclic sequential scan over a set larger than the L1 keeps the part that fit
+/// resident (no LRU thrash), so later passes hit the L1 for most of its capacity.
+#[test]
+fn cyclic_scan_larger_than_l1_keeps_a_stable_part() {
+    let (_hdd, _ssd, eng) = mk(512, 256, 64, CacheMode::WriteThrough);
+    let cap = eng.telemetry().ram.capacity_bytes;
+    let set = cap + cap / 2;
+    let mut buf = vec![0u8; MIB as usize];
+    let pass = |eng: &CacheEngine, buf: &mut [u8]| {
+        for off in (0..set).step_by(MIB as usize) {
+            eng.read(off, buf).unwrap();
+        }
+    };
+    pass(&eng, &mut buf);
+    let h0 = eng.telemetry().ram.hit_bytes;
+    pass(&eng, &mut buf);
+    pass(&eng, &mut buf);
+    let t = eng.telemetry().ram;
+    let per_pass = (t.hit_bytes - h0) / 2;
+    eprintln!("L1 cap {cap} set {set} hit bytes per pass {per_pass} scan_skips {}", t.scan_skips);
+    assert!(t.scan_skips > 0, "scan admission never skipped a fill");
+    assert!(per_pass >= cap * 8 / 10, "cyclic scan thrashed the L1: {per_pass} of {cap} per pass");
+    eng.shutdown().unwrap();
+}
