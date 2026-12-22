@@ -636,6 +636,38 @@ impl WriteBackJournal {
     /// Releases `state` read lock BEFORE reading from the SSD so foreground `append()` calls
     /// never block behind flusher SSD I/O, and coalesces adjacent ring segments into large
     /// 4 KiB-aligned sequential SSD reads.
+    /// HDD extents (4 KiB aligned `(start, end)`, unsorted) of the oldest dirty overlays, grouped
+    /// into the batches `peek_batch(max_bytes)` would return one after another; stops after
+    /// `max_segments` segments. Metadata only, no SSD reads: input of the drain-time estimate.
+    pub fn sample_drain_extents(&self, max_bytes: usize, max_segments: usize) -> Vec<Vec<(u64, u64)>> {
+        let s = self.state.read();
+        let mut out: Vec<Vec<(u64, u64)>> = Vec::new();
+        let mut cur: Vec<(u64, u64)> = Vec::new();
+        let mut total = 0usize;
+        let mut seen = 0usize;
+        for ov in s.overlays.values() {
+            let ov_bytes: usize = ov.segments.iter().map(|seg| seg.len as usize).sum();
+            if !cur.is_empty() && ov_bytes > 0 && total + ov_bytes > max_bytes {
+                out.push(std::mem::take(&mut cur));
+                total = 0;
+            }
+            for seg in &ov.segments {
+                let start = seg.hdd_offset / 4096 * 4096;
+                let end = (seg.hdd_offset + seg.len as u64).div_ceil(4096) * 4096;
+                cur.push((start, end));
+                total += seg.len as usize;
+            }
+            seen += ov.segments.len();
+            if seen >= max_segments {
+                break;
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
     pub fn peek_batch(&self, max_bytes: usize) -> io::Result<Option<Batch>> {
         struct PendingSeg {
             seq: u64,

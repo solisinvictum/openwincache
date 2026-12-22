@@ -615,8 +615,15 @@ impl CacheEngine {
         }
         sb_mgr.write(&mut sb)?;
         // Same target disk (a foreign disk gets a fresh layout with zeros): reuse its calibration.
-        let (drain_seek_init, drain_seq_init) =
-            crate::flusher::restore_drain_model(sb.drain_seek_us, sb.drain_seq_bps);
+        let (_, drain_seq_init) = crate::flusher::restore_drain_model(sb.drain_seek_us, sb.drain_seq_bps);
+        let drain_gap_init = crate::flusher::restore_gap_costs(&sb.drain_gap_costs);
+        // Until the first refresh sees dirty data, assume the most expensive learned class.
+        let drain_seek_init = drain_gap_init
+            .iter()
+            .copied()
+            .max()
+            .filter(|&c| c != 0)
+            .unwrap_or(crate::flusher::DRAIN_SEEK_US_INIT);
         let journal = Arc::new(journal);
         let block_versions: Arc<Vec<AtomicU64>> =
             Arc::new((0..VERSION_STRIPES).map(|_| AtomicU64::new(0)).collect());
@@ -656,6 +663,9 @@ impl CacheEngine {
             flusher_rate_bps: AtomicU64::new(0),
             drain_seek_us: AtomicU64::new(drain_seek_init),
             drain_seq_bps: AtomicU64::new(drain_seq_init),
+            drain_gap_costs: drain_gap_init.map(AtomicU64::new),
+            drain_head: AtomicU64::new(u64::MAX),
+            drain_refresh_ns: AtomicU64::new(0),
             flush_lock: Mutex::new(()),
             version_bump: Box::new(move |b| {
                 bv_for_flush[(b as usize) % VERSION_STRIPES].fetch_add(1, Ordering::SeqCst);
