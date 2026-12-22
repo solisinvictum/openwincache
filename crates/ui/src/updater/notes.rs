@@ -39,19 +39,26 @@ pub struct NoteBlock {
 fn strip_inline_markdown(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
+    // Position of the next `]` / `)` at or after each index, filled in one backward pass, so a
+    // line full of unmatched brackets stays linear (the notes come from the network).
+    let mut next_bracket = vec![usize::MAX; chars.len() + 1];
+    let mut next_paren = vec![usize::MAX; chars.len() + 1];
+    for k in (0..chars.len()).rev() {
+        next_bracket[k] = if chars[k] == ']' { k } else { next_bracket[k + 1] };
+        next_paren[k] = if chars[k] == ')' { k } else { next_paren[k + 1] };
+    }
     let mut i = 0;
     while i < chars.len() {
-        // Markdown link: [text](url)
+        // Markdown link: [text](url). The label holds no `]`, so the recursion finds no link.
         if chars[i] == '[' {
-            if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let end_b = i + 1 + close_bracket;
-                if end_b + 1 < chars.len() && chars[end_b + 1] == '(' {
-                    if let Some(close_paren) = chars[end_b + 2..].iter().position(|&c| c == ')') {
-                        let label: String = chars[i + 1..end_b].iter().collect();
-                        out.push_str(&strip_inline_markdown(&label));
-                        i = end_b + 2 + close_paren + 1;
-                        continue;
-                    }
+            let end_b = next_bracket[i + 1];
+            if end_b != usize::MAX && end_b + 1 < chars.len() && chars[end_b + 1] == '(' {
+                let close_paren = next_paren[end_b + 2];
+                if close_paren != usize::MAX {
+                    let label: String = chars[i + 1..end_b].iter().collect();
+                    out.push_str(&strip_inline_markdown(&label));
+                    i = close_paren + 1;
+                    continue;
                 }
             }
         }
@@ -142,33 +149,18 @@ pub fn parse_markdown_notes(md: &str) -> Vec<NoteBlock> {
             continue;
         }
 
-        // Headings
-        if let Some(rest) = line.strip_prefix("### ") {
-            blocks.push(NoteBlock {
-                kind: NoteBlockKind::Subheading,
-                lead: String::new(),
-                text: strip_inline_markdown(rest),
-            });
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("## ") {
-            // Skip auto-generated "What's Changed" duplicate section if we already have hand-written content?
-            // Keep it as a heading so GitHub auto-generated notes still look clean!
-            blocks.push(NoteBlock {
-                kind: NoteBlockKind::Heading,
-                lead: String::new(),
-                text: strip_inline_markdown(rest),
-            });
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("# ") {
-            blocks.push(NoteBlock {
-                kind: NoteBlockKind::Heading,
-                lead: String::new(),
-                text: strip_inline_markdown(rest),
-            });
+        // Headings `#`..`######` (`#` and `##` are headings, deeper levels subheadings). A `#`
+        // line that is no heading (`#tag`, `#123`) is plain paragraph text below.
+        let level = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&level) && (line.len() == level || line.as_bytes()[level] == b' ') {
+            let text = strip_inline_markdown(&line[level..]);
+            if !text.is_empty() {
+                blocks.push(NoteBlock {
+                    kind: if level <= 2 { NoteBlockKind::Heading } else { NoteBlockKind::Subheading },
+                    lead: String::new(),
+                    text,
+                });
+            }
             i += 1;
             continue;
         }
@@ -231,19 +223,21 @@ pub fn parse_markdown_notes(md: &str) -> Vec<NoteBlock> {
             continue;
         }
 
-        // Plain paragraph (accumulate contiguous plain lines)
+        // Plain paragraph (accumulate contiguous plain lines). The first line always belongs to it:
+        // the outer checks already ruled it out as anything else, and the loop must advance.
         let mut para = Vec::new();
         while i < lines.len() {
             let cur = lines[i].trim();
-            if cur.is_empty()
-                || cur.starts_with('#')
-                || cur.starts_with('>')
-                || cur.starts_with("```")
-                || cur.starts_with("- ")
-                || cur.starts_with("* ")
-                || strip_ordered_prefix(cur).is_some()
-                || cur == "---"
-                || cur == "***"
+            if !para.is_empty()
+                && (cur.is_empty()
+                    || cur.starts_with('#')
+                    || cur.starts_with('>')
+                    || cur.starts_with("```")
+                    || cur.starts_with("- ")
+                    || cur.starts_with("* ")
+                    || strip_ordered_prefix(cur).is_some()
+                    || cur == "---"
+                    || cur == "***")
             {
                 break;
             }
@@ -304,6 +298,30 @@ pub fn format_release_date(iso: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 83c26f4c: a `#` line that is no `#`/`##`/`###` heading used to loop forever.
+    #[test]
+    fn hash_lines_always_advance() {
+        let b = parse_markdown_notes("#### Details\n#tag and #12\n##\nplain\n####### seven");
+        assert_eq!(b[0].kind, NoteBlockKind::Subheading);
+        assert_eq!(b[0].text, "Details");
+        assert_eq!(b[1].kind, NoteBlockKind::Paragraph);
+        assert_eq!(b[1].text, "#tag and #12");
+        assert_eq!(b[2].text, "plain");
+        assert_eq!(b[3].text, "####### seven");
+        assert_eq!(b.len(), 4);
+    }
+
+    /// Review 83c26f4c: many unmatched brackets must stay linear.
+    #[test]
+    fn unmatched_brackets_are_linear() {
+        let s = "[".repeat(200_000) + "](x)";
+        let t0 = std::time::Instant::now();
+        let out = strip_inline_markdown(&s);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(out.len(), 199_999, "outer link label keeps the inner brackets");
+        assert_eq!(strip_inline_markdown("see [docs](https://x/y) and [x"), "see docs and [x");
+    }
 
     #[test]
     fn parses_real_release_notes_markdown() {

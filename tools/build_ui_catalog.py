@@ -289,6 +289,8 @@ T.update({
     "Could not create updates directory: {error}":
         "Não foi possível criar a pasta de atualizações: {error}",
     "Downloaded installer was empty.": "O instalador baixado está vazio.",
+    "Could not verify the installer: the release checksum file (SHA256SUMS.txt) is missing or unreadable. Open GitHub to download manually.":
+        "Não foi possível verificar o instalador: o arquivo de somas de verificação da versão (SHA256SUMS.txt) está ausente ou ilegível. Abra o GitHub para baixar manualmente.",
     "Installer checksum verification failed (SHA-256 mismatch). The file was deleted for safety. Try downloading again.":
         "A verificação de soma de verificação do instalador falhou (SHA-256 não corresponde). O arquivo foi excluído por segurança. Tente baixar novamente.",
     "Could not finalize downloaded installer: {error}":

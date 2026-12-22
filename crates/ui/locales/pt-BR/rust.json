@@ -79,6 +79,7 @@
   "HDD EWMA: {hdd} us  |  SSD EWMA: {ssd} us": "EWMA do HD: {hdd} us  |  EWMA do SSD: {ssd} us",
   "Hits: {hits}  |  Misses: {misses}  |  Dirty Hits: {dirty}  |  Evictions: {evictions}  |  Bypasses: {bypasses}": "Acertos: {hits}  |  Erros: {misses}  |  Acertos sujos: {dirty}  |  Expulsões: {evictions}  |  Desvios: {bypasses}",
   "Inspecting folder contents and applying cache rules…": "Inspecionando o conteúdo da pasta e aplicando as regras de cache…",
+  "Could not verify the installer: the release checksum file (SHA256SUMS.txt) is missing or unreadable. Open GitHub to download manually.": "Não foi possível verificar o instalador: o arquivo de somas de verificação da versão (SHA256SUMS.txt) está ausente ou ilegível. Abra o GitHub para baixar manualmente.",
   "Installer checksum verification failed (SHA-256 mismatch). The file was deleted for safety. Try downloading again.": "A verificação de soma de verificação do instalador falhou (SHA-256 não corresponde). O arquivo foi excluído por segurança. Tente baixar novamente.",
   "Invalid installer filename in release.": "Nome de arquivo do instalador inválido na versão.",
   "January": "janeiro",
