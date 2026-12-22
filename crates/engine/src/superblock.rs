@@ -139,6 +139,11 @@ pub struct Superblock {
     /// HDD regions modified since the active index was persisted (`None` without an index, or when the
     /// superblock was written by a release that did not track regions).
     pub region_map: Option<RegionMap>,
+    /// Calibrated per-run HDD positioning cost of the drain model in µs (0 = not calibrated).
+    /// Stored in previously zero padding (offset 200), so older v2 superblocks read as 0.
+    pub drain_seek_us: u64,
+    /// Calibrated sequential HDD write bandwidth of the drain model in B/s (0 = not calibrated).
+    pub drain_seq_bps: u64,
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -217,6 +222,8 @@ impl Superblock {
             external_state_token: 0,
             index_flags: 0,
             region_map: None,
+            drain_seek_us: 0,
+            drain_seq_bps: 0,
         })
     }
 
@@ -250,6 +257,9 @@ impl Superblock {
             self.hdd_state_hash,       // 176
             self.external_state_token, // 184
             self.index_flags,          // 192
+            // drain model calibration (zero in superblocks written before it existed)
+            self.drain_seek_us,        // 200
+            self.drain_seq_bps,        // 208
         ];
         for (i, f) in fields.iter().enumerate() {
             let o = 32 + i * 8;
@@ -304,6 +314,8 @@ impl Superblock {
             external_state_token: if is_v2 { u64_at(184) } else { 0 },
             index_flags: if is_v2 { u64_at(192) } else { 0 },
             region_map: if is_v2 { RegionMap::decode(b) } else { None },
+            drain_seek_us: if is_v2 { u64_at(200) } else { 0 },
+            drain_seq_bps: if is_v2 { u64_at(208) } else { 0 },
         };
         Some(sb)
     }
@@ -400,9 +412,21 @@ mod tests {
         sb.hdd_state_hash = 0x1234_5678_9ABC_DEF0;
         sb.external_state_token = 0xCAFE_BABE_0000_0001;
         sb.index_flags = IDX_FLAG_VALID | IDX_FLAG_CRASH_SAFE;
+        sb.drain_seek_us = 2_700;
+        sb.drain_seq_bps = 200_000_000;
         let enc = sb.encode();
         let dec = Superblock::decode(&enc).expect("v2 decode");
         assert_eq!(dec, sb);
+    }
+
+    #[test]
+    fn superblock_without_drain_fields_decodes_as_uncalibrated() {
+        // A v2 superblock written before the drain fields existed has zeros at 200..216.
+        let mut sb = Superblock::layout(16 << 20, 65536, 12, 4096).unwrap();
+        sb.drain_seek_us = 0;
+        sb.drain_seq_bps = 0;
+        let dec = Superblock::decode(&sb.encode()).unwrap();
+        assert_eq!((dec.drain_seek_us, dec.drain_seq_bps), (0, 0));
     }
 
     #[test]
