@@ -614,6 +614,9 @@ impl CacheEngine {
             sb.hdd_state_hash = cur_hdd_state;
         }
         sb_mgr.write(&mut sb)?;
+        // Same target disk (a foreign disk gets a fresh layout with zeros): reuse its calibration.
+        let (drain_seek_init, drain_seq_init) =
+            crate::flusher::restore_drain_model(sb.drain_seek_us, sb.drain_seq_bps);
         let journal = Arc::new(journal);
         let block_versions: Arc<Vec<AtomicU64>> =
             Arc::new((0..VERSION_STRIPES).map(|_| AtomicU64::new(0)).collect());
@@ -651,8 +654,8 @@ impl CacheEngine {
             bp_admitted_over_limit: AtomicU64::new(0),
             hdd_latency_ewma_us: AtomicU64::new(0),
             flusher_rate_bps: AtomicU64::new(0),
-            drain_seek_us: AtomicU64::new(crate::flusher::DRAIN_SEEK_US_INIT),
-            drain_seq_bps: AtomicU64::new(crate::flusher::DRAIN_SEQ_BPS_INIT),
+            drain_seek_us: AtomicU64::new(drain_seek_init),
+            drain_seq_bps: AtomicU64::new(drain_seq_init),
             flush_lock: Mutex::new(()),
             version_bump: Box::new(move |b| {
                 bv_for_flush[(b as usize) % VERSION_STRIPES].fetch_add(1, Ordering::SeqCst);

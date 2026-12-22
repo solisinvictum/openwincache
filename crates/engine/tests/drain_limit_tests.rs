@@ -23,7 +23,7 @@ fn block_data(i: usize) -> Vec<u8> {
 
 /// Random 4 KiB writes to distinct 64 KiB blocks of a seeky HDD, with a 30 s defer window so only
 /// the limits can force flushing. Returns telemetry right after the writes and the shutdown time.
-fn run(drain_secs: u32) -> (TelemetrySnapshot, Duration, Vec<u64>, Arc<VirtualDisk>) {
+fn run(drain_secs: u32) -> (TelemetrySnapshot, Duration, Vec<u64>, Arc<VirtualDisk>, Arc<VirtualCacheStore>) {
     let hdd = VirtualDisk::new_shared(VirtualDiskConfig {
         capacity_bytes: HDD_MIB * MIB,
         sector_size: 512,
@@ -77,7 +77,7 @@ fn run(drain_secs: u32) -> (TelemetrySnapshot, Duration, Vec<u64>, Arc<VirtualDi
     }
     let t0 = Instant::now();
     eng.shutdown().unwrap();
-    (t, t0.elapsed(), offs, hdd)
+    (t, t0.elapsed(), offs, hdd, ssd)
 }
 
 fn verify(hdd: &VirtualDisk, offs: &[u64]) {
@@ -95,7 +95,7 @@ fn drain_limit_throttles_scattered_writes() {
         eprintln!("skipped: deferred writes forced on");
         return;
     }
-    let (t, shut, offs, hdd) = run(1);
+    let (t, shut, offs, hdd, _ssd) = run(1);
     eprintln!(
         "limited: est_drain={:.2}s runs={} dirty={} seek_us={} seq={:.0}MB/s shutdown={:?}",
         t.est_drain_secs, t.dirty_runs, t.dirty_bytes, t.drain_seek_us, t.drain_seq_mb_s, shut
@@ -116,13 +116,39 @@ fn drain_limit_throttles_scattered_writes() {
     verify(&hdd, &offs);
 }
 
+/// The drain calibration lives in the superblock: a restart on the same cache and disk must start
+/// from the learned values instead of the conservative initial ones.
+#[test]
+fn drain_calibration_survives_restart() {
+    if defer_forced() {
+        eprintln!("skipped: deferred writes forced on");
+        return;
+    }
+    let (t, _shut, _offs, hdd, ssd) = run(1);
+    assert!(t.drain_seek_us < openwincache_engine::flusher::DRAIN_SEEK_US_INIT / 2, "not calibrated: {}", t.drain_seek_us);
+    let eng = CacheEngine::new(
+        hdd,
+        ssd,
+        EngineConfig { cache_mode: CacheMode::WriteBack, ..Default::default() },
+    )
+    .unwrap();
+    let r = eng.telemetry();
+    eprintln!("before restart seek_us={} after restart seek_us={} seq={:.0}MB/s", t.drain_seek_us, r.drain_seek_us, r.drain_seq_mb_s);
+    assert!(
+        r.drain_seek_us < openwincache_engine::flusher::DRAIN_SEEK_US_INIT / 2,
+        "calibration lost on restart: seek_us={}",
+        r.drain_seek_us
+    );
+    eng.shutdown().unwrap();
+}
+
 #[test]
 fn drain_limit_off_keeps_scattered_writes_deferred() {
     if defer_forced() {
         eprintln!("skipped: deferred writes forced on");
         return;
     }
-    let (t, _shut, offs, hdd) = run(0);
+    let (t, _shut, offs, hdd, _ssd) = run(0);
     eprintln!("unlimited: est_drain={:.2}s runs={} dirty={}", t.est_drain_secs, t.dirty_runs, t.dirty_bytes);
     // Nothing may be flushed early: every write is still dirty when the burst ends.
     assert_eq!(t.dirty_bytes, WRITES as u64 * 4096, "control run flushed before the defer window");
