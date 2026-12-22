@@ -131,6 +131,9 @@ struct JState {
     dirty_bytes: u64,
     /// Number of maximal runs of consecutive dirty blocks (block-size granularity). Each run costs
     /// roughly one HDD seek when the journal is drained; kept exact by `block_ref`/`block_unref`.
+    /// Several disjoint small writes inside one block count as one run: the flusher calibrates the
+    /// per-run cost from real flushes measured with the same counting, so that extra intra-block
+    /// head movement ends up in the calibrated seek time instead of the run count.
     dirty_runs: u64,
 }
 
@@ -144,6 +147,7 @@ impl JState {
             let left = b > 0 && self.by_block.contains_key(&(b - 1));
             let right = self.by_block.contains_key(&(b + 1));
             // New isolated run (+1), extends one run (0) or bridges two runs into one (-1).
+            debug_assert!(self.dirty_runs + 1 >= left as u64 + right as u64, "dirty_runs drift");
             self.dirty_runs = (self.dirty_runs + 1).saturating_sub(left as u64 + right as u64);
         }
     }
@@ -157,6 +161,7 @@ impl JState {
             let left = b > 0 && self.by_block.contains_key(&(b - 1));
             let right = self.by_block.contains_key(&(b + 1));
             // Removing an isolated run (-1), shrinking a run (0) or splitting one into two (+1).
+            debug_assert!(self.dirty_runs + left as u64 + right as u64 >= 1, "dirty_runs drift");
             self.dirty_runs = (self.dirty_runs + left as u64 + right as u64).saturating_sub(1);
         }
     }
