@@ -309,6 +309,11 @@ const L1_FLUSH_BATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Longest time a write waits for write space before falling back to a lower-tier write.
 const L1_SPACE_WAIT: Duration = Duration::from_secs(1);
 
+thread_local! {
+    /// Per-thread buffer for merged L1-miss reads (see `Engine::read_l1_miss_run`).
+    static L1_SPAN_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
@@ -1260,25 +1265,56 @@ impl CacheEngine {
         let last = (end - 1) / bs;
         // Captured before any lower-tier read of this request: fences fills against clear/UNMAP.
         let epoch0 = l1.epoch();
-        let mut miss_from: Option<u64> = None;
+        let nblk = (last - first + 1) as usize;
+        let mut hit_small = [false; 64];
+        let mut hit_vec;
+        let hit: &mut [bool] = if nblk <= hit_small.len() {
+            &mut hit_small[..nblk]
+        } else {
+            hit_vec = vec![false; nblk];
+            &mut hit_vec
+        };
+        // Pass 1: serve everything the L1 holds.
         let (mut hit_blocks, mut hit_bytes) = (0u64, 0u64);
-        for b in first..=last {
+        for (i, b) in (first..=last).enumerate() {
             let s = offset.max(b * bs);
             let e = end.min((b + 1) * bs);
             let dst = &mut buf[(s - offset) as usize..(e - offset) as usize];
             if l1.try_read(b, (s - b * bs) as usize, dst) {
                 self.l2_note_l1_hit(b);
+                hit[i] = true;
                 hit_blocks += 1;
                 hit_bytes += e - s;
-                if let Some(m) = miss_from.take() {
-                    self.read_l1_miss_run(l1, epoch0, offset, end, m, b - 1, buf)?;
-                }
-            } else if miss_from.is_none() {
-                miss_from = Some(b);
             }
         }
-        if let Some(m) = miss_from {
-            self.read_l1_miss_run(l1, epoch0, offset, end, m, last, buf)?;
+        // Pass 2: read the misses from the lower tiers. Miss runs separated only by L1 hits that
+        // the SSD tier also holds are merged into one lower read: a scattered L1 hit pattern (e.g.
+        // a sequential pass over a hot set larger than the L1) would otherwise split one large
+        // request into many small serial SSD reads, which is slower than reading it all from L2.
+        let mut i = 0usize;
+        while i < nblk {
+            if hit[i] {
+                i += 1;
+                continue;
+            }
+            let s = i;
+            let mut e = i;
+            loop {
+                while e + 1 < nblk && !hit[e + 1] {
+                    e += 1;
+                }
+                let mut g = e + 1;
+                while g < nblk && hit[g] && self.l1_gap_mergeable(l1, first + g as u64) {
+                    g += 1;
+                }
+                if g < nblk && g > e + 1 && !hit[g] {
+                    e = g;
+                } else {
+                    break;
+                }
+            }
+            self.read_l1_miss_run(l1, epoch0, offset, end, first + s as u64, first + e as u64, buf, &hit[s..=e])?;
+            i = e + 1;
         }
         if hit_blocks > 0 {
             // L1 hits count as cache hits overall (hit rate), and separately in the RAM counters.
@@ -1336,8 +1372,16 @@ impl CacheEngine {
         }
     }
 
+    /// True if an L1-hit block between two miss runs may be re-read from the lower tiers as part of
+    /// one merged read: it must be in the SSD tier (no HDD seek) and hold no deferred sectors.
+    fn l1_gap_mergeable(&self, l1: &RamCache, b: u64) -> bool {
+        self.read_cache.contains(b) && !l1.has_dirty(b)
+    }
+
     /// Reads blocks `rb0..=rb1` (clipped to the request `offset..end`) from the lower tiers into
     /// the matching part of `buf` and installs them in the L1 if no mutation raced the read.
+    /// Blocks with `keep[i]` set were already served from the L1: they are read along (one merged
+    /// lower read) but neither copied into `buf` nor filled.
     #[allow(clippy::too_many_arguments)]
     fn read_l1_miss_run(
         &self,
@@ -1348,20 +1392,64 @@ impl CacheEngine {
         rb0: u64,
         rb1: u64,
         buf: &mut [u8],
+        keep: &[bool],
+    ) -> io::Result<()> {
+        debug_assert_eq!(keep.len() as u64, rb1 - rb0 + 1);
+        let merged = keep.iter().any(|&k| k);
+        if merged {
+            l1.stats.merged_reads.fetch_add(1, Ordering::Relaxed);
+            let n = (end.min((rb1 + 1) * self.block_size) - offset.max(rb0 * self.block_size)) as usize;
+            return L1_SPAN_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                if scratch.len() < n {
+                    scratch.resize(n, 0);
+                }
+                self.read_l1_miss_region(l1, epoch0, offset, end, rb0, rb1, buf, keep, &mut scratch[..n])
+            });
+        }
+        self.read_l1_miss_region(l1, epoch0, offset, end, rb0, rb1, buf, keep, &mut [])
+    }
+
+    /// Body of [`Self::read_l1_miss_run`]. With an empty `scratch` the lower tiers are read
+    /// straight into `buf`; otherwise into `scratch` (covering the whole clipped run), and only the
+    /// blocks not marked in `keep` are copied into `buf`.
+    #[allow(clippy::too_many_arguments)]
+    fn read_l1_miss_region(
+        &self,
+        l1: &RamCache,
+        epoch0: u64,
+        offset: u64,
+        end: u64,
+        rb0: u64,
+        rb1: u64,
+        buf: &mut [u8],
+        keep: &[bool],
+        scratch: &mut [u8],
     ) -> io::Result<()> {
         let bs = self.block_size;
         let s = offset.max(rb0 * bs);
         let e = end.min((rb1 + 1) * bs);
+        let use_scratch = !scratch.is_empty();
         // Versions must be sampled before the lower read starts (overlay snapshot included).
         let vers: Vec<u64> = (rb0..=rb1).map(|b| self.version_of(b)).collect();
         // Deferred (dirty) sectors are newer than the lower tiers: capture them before the lower
         // read so a flush + eviction during the read cannot hide them (invariant 8).
         let dirty: Vec<(u64, u16, Vec<u8>)> = if l1.dirty_total() > 0 {
-            (rb0..=rb1).filter_map(|b| l1.dirty_overlay(b).map(|(m, d)| (b, m, d))).collect()
+            (rb0..=rb1)
+                .zip(keep)
+                .filter(|(_, &k)| !k)
+                .filter_map(|(b, _)| l1.dirty_overlay(b).map(|(m, d)| (b, m, d)))
+                .collect()
         } else {
             Vec::new()
         };
-        self.read_lower(s, &mut buf[(s - offset) as usize..(e - offset) as usize])?;
+        // `region` covers s..e of the logical disk.
+        let region: &mut [u8] = if use_scratch {
+            &mut *scratch
+        } else {
+            &mut buf[(s - offset) as usize..(e - offset) as usize]
+        };
+        self.read_lower(s, region)?;
         for (b, mask, img) in &dirty {
             for i in 0..(bs as usize / SECTOR) {
                 if mask & (1 << i) == 0 {
@@ -1371,7 +1459,7 @@ impl CacheEngine {
                 let cs = ss.max(s);
                 let ce = (ss + SECTOR as u64).min(e);
                 if cs < ce {
-                    buf[(cs - offset) as usize..(ce - offset) as usize]
+                    region[(cs - s) as usize..(ce - s) as usize]
                         .copy_from_slice(&img[(cs - b * bs) as usize..(ce - b * bs) as usize]);
                 }
             }
@@ -1379,12 +1467,22 @@ impl CacheEngine {
         #[cfg(feature = "test-hooks")]
         self.l1_hook_call(L1HookPoint::AfterLowerRead, rb0);
         for (i, b) in (rb0..=rb1).enumerate() {
-            if self.rules.action_for(b * bs, bs) == RuleAction::Exclude {
+            if keep[i] {
                 continue;
             }
             let bs0 = s.max(b * bs);
             let be0 = e.min((b + 1) * bs);
-            let src = &buf[(bs0 - offset) as usize..(be0 - offset) as usize];
+            let dst_range = (bs0 - offset) as usize..(be0 - offset) as usize;
+            let src: &[u8] = if use_scratch {
+                let src = &scratch[(bs0 - s) as usize..(be0 - s) as usize];
+                buf[dst_range].copy_from_slice(src);
+                src
+            } else {
+                &buf[dst_range]
+            };
+            if self.rules.action_for(b * bs, bs) == RuleAction::Exclude {
+                continue;
+            }
             let v = vers[i];
             l1.fill(b, (bs0 - b * bs) as usize, src, epoch0, || self.version_of(b) == v);
         }
@@ -3258,6 +3356,7 @@ impl CacheEngine {
                 flush_mode: l1.defer_enabled().then_some(self.ram_flush_mode),
                 free_on_written: l1.defer_enabled() && l1.free_on_written(),
                 standby_marks: l1.stats.standby_marks.load(Ordering::Relaxed),
+                merged_reads: l1.stats.merged_reads.load(Ordering::Relaxed),
             }),
         }
     }
