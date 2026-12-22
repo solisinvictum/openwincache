@@ -757,15 +757,13 @@ impl CacheEngine {
         let sb_state = Arc::new(Mutex::new(sb.clone()));
         let regions = Arc::new(RegionTracker::new(hdd_cap, sb_state.clone(), sb_mgr.clone()));
         // Same target disk (a foreign disk gets a fresh layout with zeros): reuse its calibration.
-        let (_, drain_seq_init) = crate::flusher::restore_drain_model(sb.drain_seek_us, sb.drain_seq_bps);
+        let (legacy_seek_init, drain_seq_init) =
+            crate::flusher::restore_drain_model(sb.drain_seek_us, sb.drain_seq_bps);
         let drain_gap_init = crate::flusher::restore_gap_costs(&sb.drain_gap_costs);
-        // Until the first refresh sees dirty data, assume the most expensive learned class.
-        let drain_seek_init = drain_gap_init
-            .iter()
-            .copied()
-            .max()
-            .filter(|&c| c != 0)
-            .unwrap_or(crate::flusher::DRAIN_SEEK_US_INIT);
+        // Until the first refresh sees dirty data, use the persisted effective per-run cost of
+        // the last dirty set (also the only value of a superblock from before the per-class
+        // model). The maximum over the learned classes would follow a rarely seen far class.
+        let drain_seek_init = legacy_seek_init;
         let journal = Arc::new(journal);
         let block_versions: Arc<Vec<AtomicU64>> =
             Arc::new((0..VERSION_STRIPES).map(|_| AtomicU64::new(0)).collect());
@@ -3466,6 +3464,9 @@ impl CacheEngine {
         let total = hits + misses;
         let hit_rate = if total == 0 { 0.0 } else { hits as f64 * 100.0 / total as f64 };
         let pol = self.flusher_ctx.policy.read();
+        // Before the superblock lock: the estimate may sample the journal, and the flusher's
+        // superblock write must not wait for that.
+        let est_drain_secs = self.flusher_ctx.est_drain_us() as f64 / 1e6;
         let sb = self.flusher_ctx.sb_state.lock();
         TelemetrySnapshot {
             service_mode: self.service_mode,
@@ -3497,7 +3498,7 @@ impl CacheEngine {
             flusher_rate_mb_s: self.flusher_ctx.flusher_rate_bps.load(Ordering::Relaxed) as f64
                 / (1024.0 * 1024.0),
             hdd_latency_ewma_us: self.flusher_ctx.hdd_latency_ewma_us.load(Ordering::Relaxed),
-            est_drain_secs: self.flusher_ctx.est_drain_us() as f64 / 1e6,
+            est_drain_secs,
             dirty_runs: self.journal.dirty_runs(),
             drain_seek_us: self.flusher_ctx.drain_seek_us.load(Ordering::Relaxed),
             drain_seq_mb_s: self.flusher_ctx.drain_seq_bps.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),

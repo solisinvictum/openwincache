@@ -265,9 +265,13 @@ pub fn restore_gap_costs(stored: &GapHist) -> GapHist {
 }
 
 /// Folds one measured small-run batch (seek histogram `hist`, `bytes`, `io_us`) into the per-class
-/// costs. The positioning time (measured time minus transfer at `seq_bps`) is split over the
-/// classes in proportion to their predicted share; a class becomes "learned" once it carried at
-/// least a quarter of a batch, so a class seen only in passing keeps following its neighbours.
+/// costs. One batch is one linear equation `sum(hist[b] * cost[b]) = positioning time` (measured
+/// time minus transfer at `seq_bps`), so the costs are fitted by normalized least mean squares:
+/// the prediction error is spread over the classes in proportion to their run counts. A batch the
+/// costs already explain moves nothing (a mixed batch never pulls correct dense and sparse costs
+/// toward its average, as one shared scaling ratio would), and batches with different mixes
+/// separate the classes over time. A class becomes "learned" once it carried at least a quarter of
+/// the predicted time; until then it keeps following its neighbours (`effective_gap_costs`).
 /// Uses the same reliability rules as `calibrate_drain_model` (small runs, not transfer bound).
 pub fn calibrate_gap_costs(learned: &mut GapHist, hist: &GapHist, seq_bps: u64, bytes: u64, io_us: u64) {
     let runs: u64 = hist.iter().sum();
@@ -283,17 +287,19 @@ pub fn calibrate_gap_costs(learned: &mut GapHist, hist: &GapHist, seq_bps: u64, 
     if predicted == 0 {
         return;
     }
-    let ratio = (io_us - xfer_us) as f64 / predicted as f64;
+    let err = (io_us - xfer_us) as f64 - predicted as f64;
+    let norm: f64 = hist.iter().map(|&n| n as f64 * n as f64).sum();
     for b in 0..DRAIN_GAP_BUCKETS {
         if hist[b] == 0 {
             continue;
         }
         let share = (hist[b] as f64 * eff[b] as f64) / predicted as f64;
-        let sample = (eff[b] as f64 * ratio).clamp(DRAIN_SEEK_US_RANGE.0 as f64, DRAIN_SEEK_US_RANGE.1 as f64);
-        let next = eff[b] as f64 + (sample - eff[b] as f64) * share / 4.0;
-        if learned[b] != 0 || share >= 0.25 {
-            learned[b] = (next.round() as u64).clamp(DRAIN_SEEK_US_RANGE.0, DRAIN_SEEK_US_RANGE.1);
+        if learned[b] == 0 && share < 0.25 {
+            continue;
         }
+        // Step 1/4: a pure single-class batch moves its cost a quarter toward the measured value.
+        let next = eff[b] as f64 + err * hist[b] as f64 / norm / 4.0;
+        learned[b] = (next.round().max(0.0) as u64).clamp(DRAIN_SEEK_US_RANGE.0, DRAIN_SEEK_US_RANGE.1);
     }
 }
 
@@ -415,11 +421,17 @@ impl FlusherContext {
             }
         }
         if block_runs == 0 {
+            // Empty sample (journal just drained): do not hold the rate-limit slot, so the first
+            // write of the next burst prices it instead of reusing the previous regime's cost.
+            let _ = self.drain_refresh_ns.compare_exchange(now, 0, Ordering::Relaxed, Ordering::Relaxed);
             return;
         }
         let eff = effective_gap_costs(&self.learned_gap_costs());
         let per_run = predicted_seek_us(&hist, &eff).div_ceil(block_runs);
-        self.drain_seek_us.store(per_run.max(1), Ordering::Relaxed);
+        // Only the newest refresh publishes: a slower one sampled an older dirty set.
+        if self.drain_refresh_ns.load(Ordering::Relaxed) == now {
+            self.drain_seek_us.store(per_run.clamp(1, DRAIN_SEEK_US_RANGE.1), Ordering::Relaxed);
+        }
     }
 
     /// Estimated microseconds to drain the current dirty set to the HDD.
@@ -589,7 +601,12 @@ impl FlusherContext {
             sb.flushed_seq = comp.flushed_seq;
             sb.journal_head = comp.head_l;
             // Persist the drain calibration so a restart does not fall back to the initial values.
-            sb.drain_seek_us = self.drain_seek_us.load(Ordering::Relaxed);
+            // `drain_seek_us` is only the legacy single-value fallback (the per-class costs are
+            // the model): keep it inside the range `restore_drain_model` accepts.
+            sb.drain_seek_us = self
+                .drain_seek_us
+                .load(Ordering::Relaxed)
+                .clamp(DRAIN_SEEK_US_RANGE.0, DRAIN_SEEK_US_RANGE.1);
             sb.drain_seq_bps = self.drain_seq_bps.load(Ordering::Relaxed);
             sb.drain_gap_costs = self.learned_gap_costs();
             self.sb_mgr.write(&mut sb)?;
@@ -1019,6 +1036,44 @@ mod tests {
         calibrate_gap_costs(&mut learned, &dense, bps, bytes, xfer);
         calibrate_gap_costs(&mut learned, &batch(4 << 20, 4), bps, 16 << 20, 1_000_000);
         assert_eq!(learned, before);
+
+        // Mixed batches (review 70840904): batches the learned costs explain must not pull the
+        // dense and the sparse class toward the batch average (one shared ratio did: 90/10 drove
+        // dense to ~0.3 ms and sparse to ~8 ms).
+        let (d, sp) = (gap_bucket(128 << 10), gap_bucket(4 << 20));
+        for dense_runs in [runs / 2, runs * 9 / 10] {
+            let mut mix = [0u64; DRAIN_GAP_BUCKETS];
+            mix[d] = dense_runs;
+            mix[sp] = runs - dense_runs;
+            let io = mix[d] * 800 + mix[sp] * 3_500 + xfer;
+            for _ in 0..60 {
+                calibrate_gap_costs(&mut learned, &mix, bps, bytes, io);
+            }
+            let eff = effective_gap_costs(&learned);
+            assert!((750..=850).contains(&eff[d]), "dense after mix {dense_runs}: {}", eff[d]);
+            assert!((3_300..=3_700).contains(&eff[sp]), "sparse after mix {dense_runs}: {}", eff[sp]);
+        }
+    }
+
+    /// Only mixed batches (random writes spread their gaps over several classes): alternating
+    /// mixes still separate the classes instead of collapsing them to one average.
+    #[test]
+    fn mixed_batches_separate_classes() {
+        let bps = 150_000_000u64;
+        let (d, sp) = (gap_bucket(128 << 10), gap_bucket(4 << 20));
+        let (runs, bytes) = (8192u64, 8192 * 4096u64);
+        let xfer = bytes * 1_000_000 / bps;
+        let mut learned = [0u64; DRAIN_GAP_BUCKETS];
+        for i in 0..400 {
+            let dense_runs = if i % 2 == 0 { runs * 7 / 10 } else { runs * 3 / 10 };
+            let mut mix = [0u64; DRAIN_GAP_BUCKETS];
+            mix[d] = dense_runs;
+            mix[sp] = runs - dense_runs;
+            calibrate_gap_costs(&mut learned, &mix, bps, bytes, mix[d] * 800 + mix[sp] * 3_500 + xfer);
+        }
+        let eff = effective_gap_costs(&learned);
+        assert!((650..=950).contains(&eff[d]), "dense {}", eff[d]);
+        assert!((3_200..=3_800).contains(&eff[sp]), "sparse {}", eff[sp]);
     }
 
     #[test]
