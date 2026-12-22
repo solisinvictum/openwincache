@@ -6,6 +6,18 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 
+fn bad_capacity() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "target reported an invalid capacity")
+}
+
+/// `(last LBA + 1, sector size)` from READ CAPACITY, rejecting a zero sector size or an overflow.
+fn checked_capacity(last: u64, sector: u32) -> io::Result<(u64, u32)> {
+    if sector == 0 {
+        return Err(bad_capacity());
+    }
+    Ok((last.checked_add(1).ok_or_else(bad_capacity)?, sector))
+}
+
 pub struct IscsiInitiatorClient {
     stream: TcpStream,
     cmd_sn: u32,
@@ -266,7 +278,7 @@ impl IscsiInitiatorClient {
         let d = self.scsi(cdb, 32, &[])?;
         let last = u64::from_be_bytes(d[0..8].try_into().unwrap());
         let sector = u32::from_be_bytes(d[8..12].try_into().unwrap());
-        Ok((last + 1, sector))
+        checked_capacity(last, sector)
     }
 
     /// Returns `(total_sectors, sector_size)`. Disks with 2^32 or more sectors report a last LBA of
@@ -277,7 +289,8 @@ impl IscsiInitiatorClient {
         let d = self.scsi(cdb, 8, &[])?;
         let last = u32::from_be_bytes(d[0..4].try_into().unwrap()) as u64;
         let sector = u32::from_be_bytes(d[4..8].try_into().unwrap());
-        Ok((last + 1, sector))
+        let (n, s) = checked_capacity(last as u64, sector)?;
+        Ok((u32::try_from(n).map_err(|_| bad_capacity())?, s))
     }
 
     pub fn read_blocks(&mut self, lba: u64, blocks: u32, sector_size: u32) -> io::Result<Vec<u8>> {

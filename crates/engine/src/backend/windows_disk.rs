@@ -25,7 +25,9 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
-    SetEndOfFile, SetFilePointerEx, SetFileValidData, FILE_BEGIN, FILE_FLAGS_AND_ATTRIBUTES,
+    GetFileInformationByHandle, SetEndOfFile, SetFilePointerEx, SetFileValidData,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_BEGIN, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -312,11 +314,19 @@ pub fn match_target_hdd<'a>(disks: &'a [DiskInfo], cfg: &SetupConfig) -> Result<
         }
     }
 
-    // Tier 3: Saved disk number, verified not to contradict saved GUID or exact capacity.
+    // The weaker tiers below must never pick a disk whose own identity contradicts the saved
+    // one: a known, different GUID or serial means it is another drive (e.g. a same-size,
+    // same-model replacement), whatever its number or capacity.
+    let identity_conflict = |d: &DiskInfo| {
+        (!want_guid.is_empty() && !d.disk_guid.is_empty() && !d.disk_guid.eq_ignore_ascii_case(want_guid))
+            || (!want_serial.is_empty()
+                && !d.serial_number.is_empty()
+                && !d.serial_number.eq_ignore_ascii_case(want_serial))
+    };
+
+    // Tier 3: Saved disk number, verified not to contradict saved GUID, serial or exact capacity.
     if let Some(&cand) = eligible.iter().find(|d| d.disk_number == cfg.target_hdd_disk) {
-        let guid_conflict = !want_guid.is_empty()
-            && !cand.disk_guid.is_empty()
-            && !cand.disk_guid.eq_ignore_ascii_case(want_guid);
+        let guid_conflict = identity_conflict(cand);
         let size_conflict = cfg.target_hdd_size_bytes > 0
             && cand.size_bytes > 0
             && cand.size_bytes != cfg.target_hdd_size_bytes;
@@ -331,7 +341,7 @@ pub fn match_target_hdd<'a>(disks: &'a [DiskInfo], cfg: &SetupConfig) -> Result<
         let mut matches: Vec<&DiskInfo> = eligible
             .iter()
             .copied()
-            .filter(|d| d.size_bytes == cfg.target_hdd_size_bytes)
+            .filter(|d| d.size_bytes == cfg.target_hdd_size_bytes && !identity_conflict(d))
             .collect();
         if !want_model.is_empty() {
             let by_model: Vec<&DiskInfo> = matches
@@ -922,6 +932,20 @@ impl PhysicalDiskBackend {
     }
 }
 
+/// Rejects I/O of `len` bytes at `offset` that does not fit into `limit` bytes, without wrapping:
+/// offsets come from on-disk metadata, which must not be able to address outside the device.
+fn check_range(offset: u64, len: usize, limit: u64, what: &str) -> io::Result<()> {
+    match offset.checked_add(len as u64) {
+        Some(end) if end <= limit => Ok(()),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("I/O beyond {what}"))),
+    }
+}
+
+/// Absolute disk offset of partition-relative `offset`, without wrapping.
+fn partition_abs(base: u64, offset: u64) -> io::Result<u64> {
+    base.checked_add(offset).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "partition offset overflow"))
+}
+
 impl BlockDevice for PhysicalDiskBackend {
     fn capacity_bytes(&self) -> u64 {
         self.capacity
@@ -930,12 +954,17 @@ impl BlockDevice for PhysicalDiskBackend {
         self.sector
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        check_range(offset, buf.len(), self.capacity, "disk")?;
         self.io.read_at(offset, buf)
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        check_range(offset, buf.len(), self.capacity, "disk")?;
         self.io.write_at(offset, buf)
     }
     fn write_batch(&self, ops: &[(u64, &[u8])]) -> io::Result<()> {
+        for &(offset, buf) in ops {
+            check_range(offset, buf.len(), self.capacity, "disk")?;
+        }
         self.io.write_batch(ops)
     }
     fn flush(&self) -> io::Result<()> {
@@ -997,11 +1026,35 @@ fn enable_manage_volume_privilege() {
     }
 }
 
+/// The cache file must be a plain file owned by us alone: no reparse point, no second hard link
+/// (could alias a system file), not sparse (the free-space guardrail counts logical size), not a
+/// device or directory (GetFileInformationByHandle fails on devices). Returns its size.
+fn verify_cache_file_handle(h: HANDLE) -> io::Result<u64> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(h, &mut info) }.map_err(werr)?;
+    let bad = |m: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("cache file rejected: {m}")));
+    let attrs = info.dwFileAttributes;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return bad("it is a symlink/junction/reparse point");
+    }
+    if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        return bad("it is a directory");
+    }
+    if attrs & FILE_ATTRIBUTE_SPARSE_FILE.0 != 0 {
+        return bad("it is a sparse file");
+    }
+    if info.nNumberOfLinks > 1 {
+        return bad("it has more than one hard link");
+    }
+    Ok(((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64)
+}
+
 fn set_file_size(h: HANDLE, size: u64) -> io::Result<()> {
+    let size_i64 = i64::try_from(size).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file size too large"))?;
     unsafe {
-        SetFilePointerEx(h, size as i64, None, FILE_BEGIN).map_err(werr)?;
+        SetFilePointerEx(h, size_i64, None, FILE_BEGIN).map_err(werr)?;
         SetEndOfFile(h).map_err(werr)?;
-        let _ = SetFileValidData(h, size as i64); // best effort (requires SeManageVolumePrivilege enabled before CreateFileW)
+        let _ = SetFileValidData(h, size_i64); // best effort (requires SeManageVolumePrivilege enabled before CreateFileW)
     }
     Ok(())
 }
@@ -1061,22 +1114,43 @@ impl CacheFileStore {
         // Enable SeManageVolumePrivilege BEFORE CreateFileW so SetFileValidData succeeds
         // without triggering multi-GB NTFS zero-filling.
         enable_manage_volume_privilege();
-        let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        // OPEN_REPARSE_POINT: a symlink/junction planted as cache.owc is opened itself (and then
+        // rejected below) instead of redirecting LocalSystem writes to its target.
         let file = IocpFile::open(
             &path.to_string_lossy(),
-            OpenOptions { share: 0, creation: 4 /* OPEN_ALWAYS */, no_buffering: true, delete_on_close, ..Default::default() },
+            OpenOptions {
+                share: 0,
+                creation: 4, /* OPEN_ALWAYS */
+                no_buffering: true,
+                delete_on_close,
+                extra_flags: FILE_FLAG_OPEN_REPARSE_POINT.0,
+                ..Default::default()
+            },
             4096,
             4,
         )?;
+        // Identity and size come from the opened handle, not the path (no check-to-open race).
+        let existing = verify_cache_file_handle(file.raw_handle())?;
         if existing != size {
             set_file_size(file.raw_handle(), size)?;
         }
-        Ok(CacheFileStore { io: AlignedIo::new(file, 4096), size })
+        let store = CacheFileStore { io: AlignedIo::new(file, 4096), size };
+        if existing == 0 {
+            // SetFileValidData exposes whatever the volume held before. A fresh file must not
+            // start with a stale but valid superblock (e.g. of a deleted cache.owc), whose
+            // journal would then be replayed: zero both superblock slots.
+            store.write_at(0, &vec![0u8; 2 * crate::superblock::SB_SIZE])?;
+            store.flush()?;
+        }
+        Ok(store)
     }
 
     /// Safe resize (caller must have paused the engine and dropped its read index).
     pub fn resize(&mut self, new_size: u64) -> io::Result<()> {
         let size = new_size / 4096 * 4096;
+        if size < 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cache size too small"));
+        }
         set_file_size(self.io.file.raw_handle(), size)?;
         self.size = size;
         Ok(())
@@ -1088,22 +1162,16 @@ impl CacheStore for CacheFileStore {
         self.size
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if offset + buf.len() as u64 > self.size {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "beyond cache file"));
-        }
+        check_range(offset, buf.len(), self.size, "cache file")?;
         self.io.read_at(offset, buf)
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        if offset + buf.len() as u64 > self.size {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "beyond cache file"));
-        }
+        check_range(offset, buf.len(), self.size, "cache file")?;
         self.io.write_at(offset, buf)
     }
     fn write_batch(&self, ops: &[(u64, &[u8])]) -> io::Result<()> {
         for &(offset, buf) in ops {
-            if offset + buf.len() as u64 > self.size {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "beyond cache file"));
-            }
+            check_range(offset, buf.len(), self.size, "cache file")?;
         }
         self.io.write_batch(ops)
     }
@@ -1160,16 +1228,12 @@ impl CacheStore for DedicatedPartitionStore {
         self.length
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if offset + buf.len() as u64 > self.length {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "beyond partition"));
-        }
-        self.io.read_at(self.offset + offset, buf)
+        check_range(offset, buf.len(), self.length, "partition")?;
+        self.io.read_at(partition_abs(self.offset, offset)?, buf)
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        if offset + buf.len() as u64 > self.length {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "beyond partition"));
-        }
-        self.io.write_at(self.offset + offset, buf)
+        check_range(offset, buf.len(), self.length, "partition")?;
+        self.io.write_at(partition_abs(self.offset, offset)?, buf)
     }
     fn flush(&self) -> io::Result<()> {
         self.io.file.flush()
@@ -1401,6 +1465,13 @@ mod tests {
             ..Default::default()
         };
         assert!(match_target_hdd(&disks, &swapped).is_err());
+
+        // 6. Same-size, same-model replacement (other serial, no GUID) at the saved number and
+        //    as the only size match -> refused by tier 3 and tier 4.
+        let replaced = vec![mk(3, "WDC WD20EZBX", 2_000_000, "", "SN-NEW", false)];
+        assert!(match_target_hdd(&replaced, &cfg).is_err());
+        let replaced_shifted = vec![mk(7, "WDC WD20EZBX", 2_000_000, "", "SN-NEW", false)];
+        assert!(match_target_hdd(&replaced_shifted, &cfg).is_err());
     }
 
     #[test]

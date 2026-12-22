@@ -17,7 +17,7 @@ unsafe impl Sync for AlignedBuffer {}
 
 impl AlignedBuffer {
     pub fn new(len: usize) -> Self {
-        let size = len.max(1).div_ceil(ALIGN) * ALIGN;
+        let size = Self::aligned_size(len).expect("aligned buffer size overflow");
         let layout = Layout::from_size_align(size, ALIGN).expect("layout");
         let ptr = unsafe { alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "allocation failure");
@@ -33,7 +33,12 @@ impl AlignedBuffer {
         self.ptr
     }
     fn alloc_size(&self) -> usize {
-        self.len.max(1).div_ceil(ALIGN) * ALIGN
+        Self::aligned_size(self.len).expect("aligned buffer size overflow")
+    }
+    /// `len` rounded up to `ALIGN` without wrapping; `None` if it exceeds what `Layout` accepts.
+    fn aligned_size(len: usize) -> Option<usize> {
+        let size = len.max(1).checked_next_multiple_of(ALIGN)?;
+        (size <= isize::MAX as usize - (ALIGN - 1)).then_some(size)
     }
 }
 
@@ -122,15 +127,23 @@ thread_local! {
 /// Runs `f` with a lock-free, thread-local 4 KiB-aligned scratch buffer of at least `min_len` bytes.
 /// Eliminates global pool mutex contention and heap allocation on concurrent read-hit paths.
 pub fn with_tls_aligned_buf<R>(min_len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-    TLS_SCRATCH.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let needs_alloc = slot.as_ref().map_or(true, |b| b.len() < min_len);
-        if needs_alloc {
-            *slot = Some(AlignedBuffer::new(min_len));
-        }
-        let buf = slot.as_mut().unwrap();
-        f(&mut buf[..min_len])
-    })
+    // Take the buffer out of the cell while `f` runs: a nested call on the same thread then just
+    // allocates its own buffer instead of panicking on a second `borrow_mut`.
+    let mut buf = TLS_SCRATCH
+        .with(|cell| cell.borrow_mut().take())
+        .filter(|b| b.len() >= min_len)
+        .unwrap_or_else(|| AlignedBuffer::new(min_len));
+    let r = f(&mut buf[..min_len]);
+    // Keep at most 4 MiB per thread so one huge read does not pin its buffer forever.
+    if buf.len() <= 4 * 1024 * 1024 {
+        TLS_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|b| b.len() < buf.len()) {
+                *slot = Some(buf);
+            }
+        });
+    }
+    r
 }
 
 #[cfg(test)]
