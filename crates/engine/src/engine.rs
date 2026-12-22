@@ -83,6 +83,9 @@ pub fn store_has_dirty_journal(ssd: Arc<dyn CacheStore>) -> io::Result<bool> {
     if old.journal_size == 0 || old.block_size == 0 {
         return Ok(false);
     }
+    if !journal_geometry_sane(&old, ssd.capacity_bytes()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "cache superblock has an invalid journal geometry"));
+    }
     let j = WriteBackJournal::recover(
         ssd,
         old.journal_offset,
@@ -90,6 +93,7 @@ pub fn store_has_dirty_journal(ssd: Arc<dyn CacheStore>) -> io::Result<bool> {
         old.block_size as u64,
         old.journal_head,
         old.flushed_seq,
+        u64::MAX,
     )?;
     Ok(j.has_dirty())
 }
@@ -469,6 +473,7 @@ fn drain_stale_journal(
         old.block_size as u64,
         old.journal_head,
         old.flushed_seq,
+        hdd.capacity_bytes(),
     )?;
     if !j.has_dirty() {
         return Ok(());
@@ -539,6 +544,7 @@ impl CacheEngine {
                         old.block_size.max(4096) as u64,
                         old.journal_head,
                         old.flushed_seq,
+                        hdd_cap,
                     )?;
                     if existing_journal.has_dirty() {
                         return Err(io::Error::new(
@@ -603,6 +609,7 @@ impl CacheEngine {
                     block_size,
                     old.journal_head,
                     old.flushed_seq,
+                    hdd_cap,
                 )?;
 
                 // Attempt fast persistent read-cache reload if all integrity & HDD-unchanged guards pass.

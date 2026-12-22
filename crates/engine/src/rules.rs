@@ -228,7 +228,12 @@ impl RuleEngine {
     pub fn validate_folder_drive(&self, folder: &str) -> Result<String, PrewarmError> {
         let g = self.inner.read();
         let drive = extract_drive_letter(folder).ok_or(PrewarmError::InvalidPath)?;
-        if !g.allowed_drives.is_empty() && !g.allowed_drives.contains(&drive) {
+        // No registered cached drive means no folder can be valid (consistent with
+        // `resolve_prewarm_source`, which fails without volumes).
+        if g.allowed_drives.is_empty() {
+            return Err(PrewarmError::NoDriveLetter);
+        }
+        if !g.allowed_drives.contains(&drive) {
             return Err(PrewarmError::WrongDrive {
                 actual_drive: drive,
                 allowed_drives: g.allowed_drives.clone(),
@@ -238,15 +243,28 @@ impl RuleEngine {
     }
 
     pub fn add_rule(&self, kind: CacheRuleKind) -> CacheRule {
+        self.add_rule_with_cancel(kind, &AtomicBool::new(false))
+    }
+
+    /// Adds a rule. The filesystem walk that resolves its extents runs WITHOUT the rule lock, so
+    /// cache I/O (`action_for`) is never stalled by a large folder or extension rule.
+    pub fn add_rule_with_cancel(&self, kind: CacheRuleKind, cancel: &AtomicBool) -> CacheRule {
+        let (rule, volumes) = {
+            let mut g = self.inner.write();
+            let id = g.next_id;
+            g.next_id += 1;
+            let rule = CacheRule { id, kind, enabled: true };
+            g.rules.push(rule.clone());
+            (rule, g.volumes.clone())
+        };
+        let extents = resolve_rule_volumes(&volumes, &rule.kind, cancel);
         let mut g = self.inner.write();
-        let id = g.next_id;
-        g.next_id += 1;
-        let rule = CacheRule { id, kind, enabled: true };
-        let extents = resolve_rule(&g, &rule.kind);
-        g.rule_extents.insert(id, extents);
-        g.rules.push(rule.clone());
-        g.rebuild();
-        self.sync_active_flag(&g);
+        // The rule may have been removed while it was being resolved.
+        if g.rules.iter().any(|r| r.id == rule.id) {
+            g.rule_extents.insert(rule.id, extents);
+            g.rebuild();
+            self.sync_active_flag(&g);
+        }
         rule
     }
 
@@ -388,23 +406,23 @@ impl RuleEngine {
                     PrewarmError::NotADirectory,
                 ));
             }
-            // Guard against junctions/symlinks that point off the cached drive.
-            if let Ok(canon) = std::fs::canonicalize(path) {
-                if let Some(canon_drive) = extract_drive_letter(&canon.to_string_lossy()) {
-                    if !g.allowed_drives.is_empty() && !g.allowed_drives.contains(&canon_drive) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            PrewarmError::WrongDrive {
-                                actual_drive: canon_drive,
-                                allowed_drives: g.allowed_drives.clone(),
-                            },
-                        ));
-                    }
-                }
+            // Guard against junctions/symlinks that point off the cached drive, and scan the
+            // resolved path (not the original one) so the check and the walk agree.
+            let canon = std::fs::canonicalize(path)?;
+            let canon_drive = extract_drive_letter(&canon.to_string_lossy())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, PrewarmError::InvalidPath))?;
+            if canon_drive != drive {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    PrewarmError::WrongDrive {
+                        actual_drive: canon_drive,
+                        allowed_drives: g.allowed_drives.clone(),
+                    },
+                ));
             }
             let cluster = cluster_size(path)?;
             return Ok(PrewarmSource::Real {
-                path: path.to_path_buf(),
+                path: canon,
                 part_offset: *off,
                 cluster_size: cluster,
             });
@@ -662,6 +680,10 @@ where
                             pinned,
                             tier,
                         });
+                        if res.files.len() >= MAX_PREWARM_CANDIDATES {
+                            stack.clear();
+                            break;
+                        }
                     }
                 }
                 if since_report >= 64 {
@@ -677,11 +699,6 @@ where
     // (maximizing HDD seeks eliminated per MiB of SSD cache space).
     res.files.sort_unstable_by_key(|f| (f.tier, f.size_bytes));
     res
-}
-
-fn resolve_rule(g: &Inner, kind: &CacheRuleKind) -> Vec<(u64, u64)> {
-    let never = AtomicBool::new(false);
-    resolve_rule_volumes(&g.volumes, kind, &never)
 }
 
 fn resolve_rule_volumes(
@@ -721,19 +738,22 @@ fn resolve_rule_volumes(
                 return vec![];
             };
             let path = Path::new(trimmed);
-            if let Ok(canon) = std::fs::canonicalize(path) {
-                if let Some(cd) = extract_drive_letter(&canon.to_string_lossy()) {
-                    if cd != drive {
-                        return vec![];
-                    }
-                }
+            // Walk the resolved path, and only if it stays on the rule's drive.
+            let Ok(canon) = std::fs::canonicalize(path) else { return vec![] };
+            if extract_drive_letter(&canon.to_string_lossy()).as_deref() != Some(drive.as_str()) {
+                return vec![];
             }
             let Ok(cluster) = cluster_size(path) else { return vec![] };
-            walk_extents_cancellable(path, *off, cluster, &|_| true, cancel)
+            walk_extents_cancellable(&canon, *off, cluster, &|_| true, cancel)
         }
     };
     ranges.into_iter().map(|(s, l)| (s, s + l)).collect()
 }
+
+/// Upper bound for extents collected by one folder/extension walk (memory bound of the service).
+const MAX_WALK_EXTENTS: usize = 4_000_000;
+/// Upper bound for pre-warm candidate files collected by one scan.
+const MAX_PREWARM_CANDIDATES: usize = 1_000_000;
 
 fn walk_extents(dir: &Path, part_off: u64, cluster: u64, filter: &dyn Fn(&Path) -> bool) -> Vec<(u64, u64)> {
     let never = AtomicBool::new(false);
@@ -764,7 +784,10 @@ fn walk_extents_cancellable(
                 stack.push(p);
             } else if ft.is_file() && filter(&p) {
                 if let Ok(ex) = query_file_extents(&p, cluster) {
-                    out.extend(ex.into_iter().map(|(o, l)| (o + part_off, l)));
+                    out.extend(ex.into_iter().filter_map(|(o, l)| o.checked_add(part_off).map(|o| (o, l))));
+                }
+                if out.len() >= MAX_WALK_EXTENTS {
+                    return out;
                 }
             }
         }
@@ -831,22 +854,43 @@ pub fn query_file_extents(path: &Path, cluster: u64) -> io::Result<Vec<(u64, u64
             Err(e) if (e.code().0 & 0xFFFF) == ERROR_MORE_DATA => true,
             Err(e) => break Err(io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32)),
         };
-        let count = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed retrieval pointers");
+        let ret = (ret as usize).min(buf.len());
+        if ret < 16 {
+            break if more { Err(bad()) } else { Ok(()) };
+        }
+        // Only entries fully inside the returned bytes are valid (ERROR_MORE_DATA may truncate).
+        let count = (u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize).min((ret - 16) / 16);
         let mut vcn = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let mut malformed = false;
         for i in 0..count {
             let o = 16 + i * 16;
-            if o + 16 > ret as usize && !more {
-                break;
-            }
             let next = i64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
             let lcn = i64::from_le_bytes(buf[o + 8..o + 16].try_into().unwrap());
+            let Some(clusters) = next.checked_sub(vcn).filter(|d| *d > 0) else {
+                malformed = true;
+                break;
+            };
             if lcn >= 0 {
-                result.push((lcn as u64 * cluster, (next - vcn) as u64 * cluster));
+                match ((lcn as u64).checked_mul(cluster), (clusters as u64).checked_mul(cluster)) {
+                    (Some(off), Some(len)) => result.push((off, len)),
+                    _ => {
+                        malformed = true;
+                        break;
+                    }
+                }
             }
             vcn = next;
         }
+        if malformed {
+            break Err(bad());
+        }
         if !more {
             break Ok(());
+        }
+        // ERROR_MORE_DATA without progress would re-issue the same query forever.
+        if vcn <= start_vcn {
+            break Err(bad());
         }
         start_vcn = vcn;
     };

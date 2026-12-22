@@ -7,38 +7,45 @@
 use crate::{IpcRequest, IpcResponse};
 use std::ffi::c_void;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, RevertToSelf, TokenElevation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY,
+    GetTokenInformation, RevertToSelf, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
-    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+    ImpersonateNamedPipeClient, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetEvent,
-    WaitForMultipleObjects, INFINITE,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
+    OpenThreadToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+/// `start + d`, saturating far in the future instead of panicking on overflow.
+fn deadline_after(start: Instant, d: Duration) -> Instant {
+    start.checked_add(d).unwrap_or_else(|| start + Duration::from_secs(365 * 24 * 3600))
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -67,35 +74,136 @@ impl SendHandle {
 
 // ---------------------------------------------------------------- client side
 
-fn sync_read_exact(h: HANDLE, buf: &mut [u8]) -> io::Result<()> {
+/// Overlapped client I/O bounded by `deadline`. On timeout the pending I/O is cancelled and
+/// `ErrorKind::TimedOut` is returned, so a stalled or squatted pipe server cannot hang the
+/// caller forever.
+fn client_io(
+    h: HANDLE,
+    deadline: Instant,
+    start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+) -> io::Result<usize> {
+    let ev = Event::new()?;
+    let mut ov = OVERLAPPED { hEvent: ev.handle(), ..Default::default() };
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    match start(&mut ov) {
+        Ok(()) => {}
+        Err(e) if is_code(&e, ERROR_IO_PENDING) => {
+            let w =
+                unsafe { WaitForSingleObject(ev.handle(), timeout.as_millis().min(u32::MAX as u128) as u32) };
+            if w != WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = CancelIoEx(h, Some(&ov));
+                    let mut n = 0u32;
+                    let _ = GetOverlappedResult(h, &ov, &mut n, true);
+                }
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        Err(e) if is_code(&e, ERROR_BROKEN_PIPE) || is_code(&e, ERROR_PIPE_NOT_CONNECTED) => {
+            return Ok(0)
+        }
+        Err(e) => return Err(werr(e)),
+    }
+    let mut n = 0u32;
+    match unsafe { GetOverlappedResult(h, &ov, &mut n, false) } {
+        Ok(()) => Ok(n as usize),
+        Err(e) if is_code(&e, ERROR_BROKEN_PIPE) || is_code(&e, ERROR_PIPE_NOT_CONNECTED) => Ok(0),
+        Err(e) => Err(werr(e)),
+    }
+}
+
+fn client_read_exact(h: HANDLE, deadline: Instant, buf: &mut [u8]) -> io::Result<()> {
     let mut done = 0;
     while done < buf.len() {
-        let mut n = 0u32;
-        let r = unsafe { ReadFile(h, Some(&mut buf[done..]), Some(&mut n), None) };
-        match r {
-            Ok(()) => {
-                if n == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                done += n as usize;
-            }
-            Err(e) if is_code(&e, ERROR_BROKEN_PIPE) => {
-                return Err(io::ErrorKind::UnexpectedEof.into())
-            }
-            Err(e) => return Err(werr(e)),
+        let slice = &mut buf[done..];
+        let n = client_io(h, deadline, |ov| unsafe { ReadFile(h, Some(slice), None, Some(ov)) })?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        done += n;
     }
     Ok(())
 }
 
-fn sync_write_all(h: HANDLE, buf: &[u8]) -> io::Result<()> {
+fn client_write_all(h: HANDLE, deadline: Instant, buf: &[u8]) -> io::Result<()> {
     let mut done = 0;
     while done < buf.len() {
-        let mut n = 0u32;
-        unsafe { WriteFile(h, Some(&buf[done..]), Some(&mut n), None) }.map_err(werr)?;
-        done += n as usize;
+        let slice = &buf[done..];
+        let n = client_io(h, deadline, |ov| unsafe { WriteFile(h, Some(slice), None, Some(ov)) })?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        done += n;
     }
     Ok(())
+}
+
+/// Well-known SID of the LocalSystem account (S-1-5-18), as raw SID bytes.
+const LOCAL_SYSTEM_SID: [u8; 9] = [1, 1, 0, 0, 0, 0, 0, 5, 18];
+
+/// Returns the user SID (raw bytes) of the given process's token; `pid == 0` means the current
+/// process. Returns `None` when the token or SID cannot be obtained.
+fn process_user_sid(pid: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let mut token = HANDLE::default();
+        if pid == 0 {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return None;
+            }
+        } else {
+            let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return None;
+            };
+            if OpenProcessToken(proc, TOKEN_QUERY, &mut token).is_err() {
+                let _ = CloseHandle(proc);
+                return None;
+            }
+            let _ = CloseHandle(proc);
+        }
+        let mut buf = [0u8; 128];
+        let mut ret = 0u32;
+        let r = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.len() as u32,
+            &mut ret,
+        );
+        let _ = CloseHandle(token);
+        if r.is_err() {
+            return None;
+        }
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = tu.User.Sid.0 as *const u8;
+        if sid.is_null() {
+            return None;
+        }
+        // SID layout: revision, sub-authority count, 6-byte authority, then 4 bytes per sub-authority.
+        let count = *sid.add(1) as usize;
+        Some(std::slice::from_raw_parts(sid, 8 + 4 * count).to_vec())
+    }
+}
+
+/// Verifies the process behind a connected pipe: it must run in session 0 (services; ordinary
+/// users cannot start processes there, and an unelevated client may not open a LocalSystem
+/// token, so the session is the check that works for every client) or as LocalSystem or the same
+/// user as this client (console/sandbox/test mode). Mitigates pipe-name squatting, where a local
+/// user pre-creates `\\.\pipe\openwincache` and spoofs responses.
+fn pipe_server_is_trusted(h: HANDLE) -> bool {
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeServerProcessId(h, &mut pid).is_err() || pid == 0 {
+            return false;
+        }
+        let mut session = u32::MAX;
+        if windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session).is_ok() && session == 0 {
+            return true;
+        }
+        match process_user_sid(pid) {
+            Some(sid) => sid == LOCAL_SYSTEM_SID.to_vec() || Some(sid) == process_user_sid(0),
+            None => false,
+        }
+    }
 }
 
 /// Connects to `pipe_name`, sends one request, and returns the reply.
@@ -110,7 +218,7 @@ pub fn request(pipe_name: &str, req: &IpcRequest, timeout: Duration) -> io::Resu
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_FLAG_OVERLAPPED,
                 HANDLE::default(),
             )
         };
@@ -129,6 +237,14 @@ pub fn request(pipe_name: &str, req: &IpcRequest, timeout: Duration) -> io::Resu
         }
     };
     let result = (|| {
+        // Reject squatted pipes before sending anything: the server must be the real service.
+        if !pipe_server_is_trusted(handle) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pipe server is not the OpenWinCache service (possible pipe-name squatting)",
+            ));
+        }
+        let deadline = deadline_after(start, timeout);
         let payload = serde_json::to_vec(req).map_err(io::Error::other)?;
         if payload.len() > MAX_FRAME {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame too large"));
@@ -136,15 +252,15 @@ pub fn request(pipe_name: &str, req: &IpcRequest, timeout: Duration) -> io::Resu
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(&payload);
-        sync_write_all(handle, &frame)?;
+        client_write_all(handle, deadline, &frame)?;
         let mut len = [0u8; 4];
-        sync_read_exact(handle, &mut len)?;
+        client_read_exact(handle, deadline, &mut len)?;
         let len = u32::from_le_bytes(len) as usize;
         if len > MAX_FRAME {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
         }
         let mut body = vec![0u8; len];
-        sync_read_exact(handle, &mut body)?;
+        client_read_exact(handle, deadline, &mut body)?;
         serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     })();
     unsafe {
@@ -173,26 +289,38 @@ impl Drop for Event {
     }
 }
 
-/// Overlapped I/O wrapper that can be interrupted by the shutdown event.
-/// Returns number of bytes transferred, or `Interrupted` on shutdown.
+/// Overlapped I/O wrapper that can be interrupted by the shutdown event or by an idle timeout.
+/// Returns number of bytes transferred, or `Interrupted` on shutdown / `TimedOut` on timeout.
 fn overlapped_io(
     h: HANDLE,
     shutdown: HANDLE,
+    deadline: Instant,
     start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
 ) -> io::Result<usize> {
     let ev = Event::new()?;
     let mut ov = OVERLAPPED { hEvent: ev.handle(), ..Default::default() };
+    let timeout = deadline.saturating_duration_since(Instant::now());
     match start(&mut ov) {
         Ok(()) => {}
         Err(e) if is_code(&e, ERROR_IO_PENDING) => {
-            let w = unsafe { WaitForMultipleObjects(&[ev.handle(), shutdown], false, INFINITE) };
+            let w = unsafe {
+                WaitForMultipleObjects(
+                    &[ev.handle(), shutdown],
+                    false,
+                    timeout.as_millis().min(u32::MAX as u128) as u32,
+                )
+            };
             if w.0 != WAIT_OBJECT_0.0 {
+                // Shutdown event or idle timeout: cancel and reap the pending I/O.
                 unsafe {
                     let _ = CancelIoEx(h, Some(&ov));
                     let mut n = 0u32;
                     let _ = GetOverlappedResult(h, &ov, &mut n, true);
                 }
-                return Err(io::ErrorKind::Interrupted.into());
+                if w.0 == WAIT_OBJECT_0.0 + 1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                return Err(io::ErrorKind::TimedOut.into());
             }
         }
         Err(e) if is_code(&e, ERROR_BROKEN_PIPE) || is_code(&e, ERROR_PIPE_NOT_CONNECTED) => {
@@ -208,11 +336,11 @@ fn overlapped_io(
     }
 }
 
-fn srv_read_exact(h: HANDLE, shutdown: HANDLE, buf: &mut [u8]) -> io::Result<()> {
+fn srv_read_exact(h: HANDLE, shutdown: HANDLE, deadline: Instant, buf: &mut [u8]) -> io::Result<()> {
     let mut done = 0;
     while done < buf.len() {
         let slice = &mut buf[done..];
-        let n = overlapped_io(h, shutdown, |ov| unsafe { ReadFile(h, Some(slice), None, Some(ov)) })?;
+        let n = overlapped_io(h, shutdown, deadline, |ov| unsafe { ReadFile(h, Some(slice), None, Some(ov)) })?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -221,11 +349,11 @@ fn srv_read_exact(h: HANDLE, shutdown: HANDLE, buf: &mut [u8]) -> io::Result<()>
     Ok(())
 }
 
-fn srv_write_all(h: HANDLE, shutdown: HANDLE, buf: &[u8]) -> io::Result<()> {
+fn srv_write_all(h: HANDLE, shutdown: HANDLE, deadline: Instant, buf: &[u8]) -> io::Result<()> {
     let mut done = 0;
     while done < buf.len() {
         let slice = &buf[done..];
-        let n = overlapped_io(h, shutdown, |ov| unsafe { WriteFile(h, Some(slice), None, Some(ov)) })?;
+        let n = overlapped_io(h, shutdown, deadline, |ov| unsafe { WriteFile(h, Some(slice), None, Some(ov)) })?;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -289,6 +417,27 @@ pub fn is_client_elevated(pipe: HANDLE) -> bool {
 }
 
 pub type Handler = dyn Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static;
+
+/// Maximum number of concurrent client sessions. Idle clients must not be able to exhaust the
+/// 255 pipe instances; connections beyond this cap are closed immediately.
+const MAX_SESSIONS: usize = 64;
+static SESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Idle timeout between requests and body timeout after a header arrived (#10).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ensures the connected pipe instance is disconnected and its handle closed even if the
+/// session handler panics, so a panic cannot leak pipe instances.
+struct PipeGuard(HANDLE);
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DisconnectNamedPipe(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 pub struct PipeServer {
     shutdown: Arc<Event>,
@@ -374,7 +523,24 @@ pub fn serve(
     handler: Arc<Handler>,
 ) -> io::Result<PipeServer> {
     let name = wide(pipe_name);
-    let first = create_instance(&name, true, enforce_admin)?;
+    let first = create_instance(&name, true, enforce_admin).map_err(|e| {
+        // A pre-created pipe object (squatting) makes the first instance fail with these codes.
+        let squatted = matches!(
+            e.raw_os_error(),
+            Some(c) if c == ERROR_ACCESS_DENIED.0 as i32 || c == ERROR_PIPE_BUSY.0 as i32
+        );
+        if squatted {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "pipe {pipe_name}: could not create the first instance ({e}); \
+                     another process may have pre-created the pipe name (pipe-name squatting)"
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
     let shutdown = Arc::new(Event::new()?);
     let sd = shutdown.clone();
     let first = SendHandle::new(first);
@@ -403,30 +569,35 @@ pub fn serve(
                     // Create the replacement listening instance BEFORE spawning the worker so the
                     // pipe never transiently drops to 0 open instances under concurrent load.
                     next = create_instance(&name, false, enforce_admin).ok();
+                    // Cap concurrent sessions; close the new connection immediately when full.
+                    if SESSIONS.fetch_add(1, Ordering::Relaxed) >= MAX_SESSIONS {
+                        SESSIONS.fetch_sub(1, Ordering::Relaxed);
+                        unsafe {
+                            let _ = DisconnectNamedPipe(inst);
+                            let _ = CloseHandle(inst);
+                        }
+                        continue;
+                    }
                     let h = SendHandle::new(inst);
                     let handler = handler.clone();
                     let sd2 = sd.clone();
                     workers.retain(|w| !w.is_finished());
                     if let Ok(j) = std::thread::Builder::new().name("owc-pipe-client".into()).spawn(
                         move || {
-                            client_session(h.get(), sd2.handle(), enforce_admin, &*handler);
-                            unsafe {
-                                // Only flush unread bytes when the client ended normally; during
-                                // service shutdown, disconnect immediately so a lagging client
-                                // cannot stall teardown.
-                                let shutting_down =
-                                    WaitForMultipleObjects(&[sd2.handle()], false, 0).0
-                                        == WAIT_OBJECT_0.0;
-                                if !shutting_down {
-                                    let _ = FlushFileBuffers(h.get());
-                                }
-                                let _ = DisconnectNamedPipe(h.get());
-                                let _ = CloseHandle(h.get());
+                            // The guard disconnects and closes the instance even on panic.
+                            let _guard = PipeGuard(h.get());
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                client_session(h.get(), sd2.handle(), enforce_admin, &*handler);
+                            }));
+                            if res.is_err() {
+                                eprintln!("openwincache: pipe client session panicked; connection closed");
                             }
+                            SESSIONS.fetch_sub(1, Ordering::Relaxed);
                         },
                     ) {
                         workers.push(j);
                     } else {
+                        SESSIONS.fetch_sub(1, Ordering::Relaxed);
                         unsafe {
                             let _ = CloseHandle(h.get());
                         }
@@ -489,16 +660,20 @@ fn overlapped_connect(inst: HANDLE, shutdown: HANDLE) -> io::Result<()> {
 
 fn client_session(h: HANDLE, shutdown: HANDLE, enforce_admin: bool, handler: &Handler) {
     loop {
+        // Idle timeout between requests; a client that sends nothing is dropped after 30 s.
+        let header_deadline = deadline_after(Instant::now(), IDLE_TIMEOUT);
         let mut len = [0u8; 4];
-        if srv_read_exact(h, shutdown, &mut len).is_err() {
+        if srv_read_exact(h, shutdown, header_deadline, &mut len).is_err() {
             return;
         }
         let len = u32::from_le_bytes(len) as usize;
         if len > MAX_FRAME {
             return;
         }
+        // Body must arrive within 10 s once the header arrived.
+        let body_deadline = deadline_after(Instant::now(), BODY_TIMEOUT);
         let mut body = vec![0u8; len];
-        if srv_read_exact(h, shutdown, &mut body).is_err() {
+        if srv_read_exact(h, shutdown, body_deadline, &mut body).is_err() {
             return;
         }
         let resp = match serde_json::from_slice::<IpcRequest>(&body) {
@@ -514,14 +689,25 @@ fn client_session(h: HANDLE, shutdown: HANDLE, enforce_admin: bool, handler: &Ha
                 }
             }
         };
-        let payload = match serde_json::to_vec(&resp) {
+        let mut payload = match serde_json::to_vec(&resp) {
             Ok(p) => p,
             Err(_) => return,
         };
+        if payload.len() > MAX_FRAME {
+            // Never send a frame the client would reject; reply with a small error instead.
+            payload = match serde_json::to_vec(&IpcResponse::Error {
+                code: "response_too_large".into(),
+                message: format!("response exceeds the {MAX_FRAME} byte frame limit"),
+            }) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+        }
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(&payload);
-        if srv_write_all(h, shutdown, &frame).is_err() {
+        let write_deadline = deadline_after(Instant::now(), IDLE_TIMEOUT);
+        if srv_write_all(h, shutdown, write_deadline, &frame).is_err() {
             return;
         }
     }

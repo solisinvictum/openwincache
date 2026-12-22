@@ -108,7 +108,7 @@ impl FrequencySketch {
         if decay_interval_gb == 0 {
             return false;
         }
-        self.should_decay_bytes(bytes_read_total, decay_interval_gb * 1024 * 1024 * 1024)
+        self.should_decay_bytes(bytes_read_total, decay_interval_gb.saturating_mul(1024 * 1024 * 1024))
     }
 
     pub fn should_decay_bytes(&self, bytes_read_total: u64, interval_bytes: u64) -> bool {
@@ -144,6 +144,10 @@ impl FrequencySketch {
 
     /// Returns `None` if the data is corrupt or has a different geometry than `expect_width`.
     pub fn from_bytes(b: &[u8], expect_width: usize) -> Option<Self> {
+        // `new` rounds widths up to a power of two; anything else could never round-trip.
+        if expect_width < 64 || !expect_width.is_power_of_two() {
+            return None;
+        }
         let need = Self::serialized_len(expect_width);
         if b.len() < need || &b[0..8] != MAGIC {
             return None;

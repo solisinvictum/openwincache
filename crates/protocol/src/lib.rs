@@ -610,7 +610,13 @@ pub fn extract_drive_letter(path: &str) -> Option<String> {
         return None;
     }
     let rest = if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
-        if stripped.len() >= 4 && stripped[..4].eq_ignore_ascii_case(r"UNC\") {
+        // Byte-slice via get() so a multi-byte character at the start cannot panic on a
+        // non-char-boundary index.
+        if stripped
+            .as_bytes()
+            .get(..4)
+            .map_or(false, |b| b.eq_ignore_ascii_case(r"UNC\".as_bytes()))
+        {
             return None;
         }
         stripped

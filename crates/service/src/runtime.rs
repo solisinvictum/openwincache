@@ -764,7 +764,12 @@ impl ServiceRuntime {
             msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
         }
 
-        recovery::prepare_physical_hdd(disk_num)?;
+        // Refuse to offline the disk that hosts the cache file itself.
+        let cache_file = match &cfg.cache_backend {
+            CacheBackendKind::CacheFile { path } => Some(Path::new(path)),
+            _ => None,
+        };
+        recovery::prepare_physical_hdd(disk_num, cache_file)?;
 
         // Set once the engine exists so a later attach failure can shut it down cleanly (draining
         // write-back data to the HDD) instead of just dropping it.
