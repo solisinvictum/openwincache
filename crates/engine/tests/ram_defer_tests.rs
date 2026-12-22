@@ -399,6 +399,40 @@ fn read_your_writes_and_shutdown_drains() {
     }
 }
 
+/// A partial cold miss on a block whose newer data sits only in the RAM L1 (deferred, not in the
+/// journal) must not promote the stale HDD block: after the flush and a restart (empty L1) the
+/// whole block has to come back merged.
+#[test]
+fn partial_miss_on_block_with_deferred_l1_data_is_not_promoted_stale() {
+    if skip() {
+        return;
+    }
+    for mode in [CacheMode::WriteThrough, CacheMode::WriteBack] {
+        let (hdd, ssd) = devs(32, 16, false);
+        let mut want = pattern(11, 8 * BS as usize);
+        hdd.write_at(0, &want).unwrap();
+        let mut c = cfg(mode, true, 25);
+        c.policy.sequential_bypass = false;
+        c.policy.sequential_promotion_hits = 1;
+        c.policy.readahead_blocks = 0;
+        let eng = open(&hdd, &ssd, c);
+        let new = pattern(12, 4096);
+        eng.write(2 * BS, &new, false).unwrap();
+        want[2 * BS as usize..2 * BS as usize + 4096].copy_from_slice(&new);
+        assert!(eng.l1_dirty_bytes() > 0, "{mode:?}: write should be deferred");
+        let off = 2 * BS + 16384;
+        assert_eq!(read_all(&eng, off, 4096), want[off as usize..off as usize + 4096], "{mode:?}");
+        assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+        eng.flush_all_dirty().unwrap();
+        assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+        eng.shutdown().unwrap();
+        drop(eng);
+        let eng = open(&hdd, &ssd, cfg(mode, false, 25));
+        assert_eq!(read_all(&eng, 2 * BS, BS as usize), want[2 * BS as usize..3 * BS as usize], "{mode:?}: merged block");
+        eng.shutdown().unwrap();
+    }
+}
+
 /// `flush_all_dirty` makes deferred data durable; a crash afterwards loses nothing.
 #[test]
 fn flush_all_dirty_then_crash_keeps_data() {
