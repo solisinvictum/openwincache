@@ -23,6 +23,7 @@ tracing-subscriber.workspace = true
 ctrlc.workspace = true
 parking_lot.workspace = true
 windows.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

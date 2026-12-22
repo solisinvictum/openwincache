@@ -1,10 +1,15 @@
 //! Built-in RFC 3720 iSCSI loopback client for zero-OS-touch automated tests and CLI tools.
 
+use crate::iscsi::chap;
 use crate::iscsi::pdu::*;
 use crate::iscsi::scsi::STATUS_GOOD;
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+/// Read/write timeout for the loopback client: a stalled peer must not hang the CLI/test forever.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn bad_capacity() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "target reported an invalid capacity")
@@ -52,7 +57,7 @@ impl IscsiInitiatorClient {
 
     /// Discovers targets on `addr` via `SendTargets=All`, then logs out. Returns `(iqn, portal)`.
     pub fn discover(addr: SocketAddr) -> io::Result<Vec<(String, String)>> {
-        let mut c = Self::login(addr, "Discovery", None)?;
+        let mut c = Self::login(addr, "Discovery", None, None)?;
         let mut req = Pdu::new(OP_TEXT_REQ);
         req.set_final(true);
         let itt = c.next_itt();
@@ -85,25 +90,78 @@ impl IscsiInitiatorClient {
     }
 
     pub fn connect(addr: SocketAddr, target_iqn: &str) -> io::Result<Self> {
-        Self::login(addr, "Normal", Some(target_iqn))
+        Self::login(addr, "Normal", Some(target_iqn), None)
     }
 
-    fn login(addr: SocketAddr, session_type: &str, target: Option<&str>) -> io::Result<Self> {
+    /// Like [`Self::connect`], but authenticates with CHAP (RFC 1994, MD5): the target issues a
+    /// challenge and the client answers with CHAP_R = MD5(CHAP_I || secret || CHAP_C).
+    pub fn connect_chap(addr: SocketAddr, target_iqn: &str, username: &str, secret: &[u8]) -> io::Result<Self> {
+        Self::login(addr, "Normal", Some(target_iqn), Some((username, secret)))
+    }
+
+    fn login(addr: SocketAddr, session_type: &str, target: Option<&str>, chap: Option<(&str, &[u8])>) -> io::Result<Self> {
         let stream = TcpStream::connect(addr)?;
         tune_loopback_socket(&stream);
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let mut c = IscsiInitiatorClient { stream, cmd_sn: 1, exp_stat_sn: 0, itt_gen: 100 };
 
-        let mut req = Pdu::new(OP_LOGIN_REQ);
-        req.set_flags(0x80 | (1 << 2) | 3); // T=1, CSG=1 (Operational), NSG=3 (FullFeature)
-        req.set_isid(&[0x40, 0x00, 0x01, 0x37, 0x00, 0x01]);
-        let itt = c.next_itt();
-        let csn = c.next_cmd_sn();
-        req.set_itt(itt);
-        req.set_u32_at(24, csn);
-        req.set_u32_at(28, 0);
-        let mut pairs = vec![
+        let isid = [0x40, 0x00, 0x01, 0x37, 0x00, 0x01];
+        let mut tsih = 0u16;
+        // One login request/response; `flags` = T|CSG|NSG.
+        let exchange = |c: &mut Self, flags: u8, pairs: &[(&str, &str)], tsih: u16| -> io::Result<Pdu> {
+            let mut req = Pdu::new(OP_LOGIN_REQ);
+            req.set_flags(flags);
+            req.set_isid(&isid);
+            req.set_u16_at(14, tsih);
+            let itt = c.next_itt();
+            req.set_itt(itt);
+            // Login PDUs are immediate: they do not advance CmdSN.
+            req.set_u32_at(24, c.cmd_sn);
+            req.set_u32_at(28, c.exp_stat_sn);
+            req.data = encode_kv(pairs);
+            req.write_to(&mut c.stream)?;
+            let resp = Pdu::read_from(&mut c.stream)?;
+            if resp.opcode() != OP_LOGIN_RESP || resp.bhs[36] != 0 {
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "iSCSI login failed"));
+            }
+            c.exp_stat_sn = resp.u32_at(24).wrapping_add(1);
+            Ok(resp)
+        };
+        let mut ident = vec![
             ("InitiatorName", "iqn.2026-04.org.openwincache:test-initiator"),
             ("SessionType", session_type),
+        ];
+        if let Some(t) = target {
+            ident.push(("TargetName", t));
+        }
+        let ident_in_op = if let Some((username, secret)) = chap {
+            // Security stage (RFC 7143 12.1.3): AuthMethod, then CHAP_A, then CHAP_N/CHAP_R.
+            let mut p = ident.clone();
+            p.push(("AuthMethod", "CHAP"));
+            let r = exchange(&mut c, 0x80 | 1, &p, 0)?; // T=1, CSG=0, NSG=1
+            let agreed = parse_kv(&r.data).into_iter().any(|(k, v)| k == "AuthMethod" && v == "CHAP");
+            if !agreed {
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "target did not agree to CHAP"));
+            }
+            let r = exchange(&mut c, 0x80 | 1, &[("CHAP_A", chap::CHAP_ALG_MD5)], 0)?;
+            let kv = parse_kv(&r.data);
+            let get = |k: &str| kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+            let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad CHAP challenge");
+            let id: u8 = get("CHAP_I").and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+            let challenge = get("CHAP_C").and_then(|v| chap::decode_hex(&v)).ok_or_else(bad)?;
+            let resp = chap::encode_hex(&chap::response(id, secret, &challenge));
+            let r = exchange(&mut c, 0x80 | 1, &[("CHAP_N", username), ("CHAP_R", &resp)], 0)?;
+            if r.flags() & 0x80 == 0 {
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "target did not leave the security stage"));
+            }
+            tsih = r.u16_at(14);
+            false
+        } else {
+            true
+        };
+        let mut pairs: Vec<(&str, &str)> = if ident_in_op { ident } else { Vec::new() };
+        pairs.extend_from_slice(&[
             ("HeaderDigest", "None"),
             ("DataDigest", "None"),
             ("MaxRecvDataSegmentLength", "262144"),
@@ -111,17 +169,12 @@ impl IscsiInitiatorClient {
             ("ImmediateData", "Yes"),
             ("DataPDUInOrder", "Yes"),
             ("DataSequenceInOrder", "Yes"),
-        ];
-        if let Some(t) = target {
-            pairs.push(("TargetName", t));
+        ]);
+        // T=1, CSG=1 (Operational), NSG=3 (FullFeature).
+        let r = exchange(&mut c, 0x80 | (1 << 2) | 3, &pairs, tsih)?;
+        if r.flags() & 0x80 == 0 {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "target did not enter full-feature phase"));
         }
-        req.data = encode_kv(&pairs);
-        req.write_to(&mut c.stream)?;
-        let resp = Pdu::read_from(&mut c.stream)?;
-        if resp.opcode() != OP_LOGIN_RESP || resp.bhs[36] != 0 {
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "iSCSI login failed"));
-        }
-        c.exp_stat_sn = resp.u32_at(24) + 1;
         Ok(c)
     }
 
@@ -144,7 +197,7 @@ impl IscsiInitiatorClient {
         Ok(())
     }
 
-    fn scsi(&mut self, cdb: [u8; 16], read_len: u32, write_data: &[u8]) -> io::Result<Vec<u8>> {
+    fn scsi(&mut self, cdb: [u8; 16], read_len: u64, write_data: &[u8]) -> io::Result<Vec<u8>> {
         let is_write = !write_data.is_empty();
         let mut cmd = Pdu::new(OP_SCSI_CMD);
         let mut flags = 0x80u8; // F=1
@@ -158,7 +211,7 @@ impl IscsiInitiatorClient {
         let itt = self.next_itt();
         let csn = self.next_cmd_sn();
         cmd.set_itt(itt);
-        let exp = if is_write { write_data.len() as u32 } else { read_len };
+        let exp = if is_write { write_data.len() as u32 } else { read_len.min(u32::MAX as u64) as u32 };
         cmd.set_u32_at(20, exp);
         cmd.set_u32_at(24, csn);
         cmd.set_u32_at(28, self.exp_stat_sn);
@@ -177,6 +230,10 @@ impl IscsiInitiatorClient {
                     let ttt = p.u32_at(20);
                     let off = p.u32_at(40) as usize;
                     let len = p.u32_at(44) as usize;
+                    // Bounds-check the R2T window against the write buffer before slicing.
+                    if off.checked_add(len).is_none_or(|end| end > write_data.len()) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "R2T outside write buffer"));
+                    }
                     let mut sent = 0usize;
                     let mut dsn = 0u32;
                     while sent < len {
@@ -205,7 +262,7 @@ impl IscsiInitiatorClient {
                         }
                         return Ok(p.data);
                     }
-                    let buf = received.get_or_insert_with(|| Vec::with_capacity(read_len as usize));
+                    let buf = received.get_or_insert_with(|| Vec::with_capacity(read_len.min(u32::MAX as u64) as usize));
                     buf.extend_from_slice(&p.data);
                     if is_final_status {
                         self.exp_stat_sn = p.u32_at(24) + 1;
@@ -276,6 +333,9 @@ impl IscsiInitiatorClient {
         cdb[1] = 0x10;
         cdb[10..14].copy_from_slice(&32u32.to_be_bytes());
         let d = self.scsi(cdb, 32, &[])?;
+        if d.len() < 12 {
+            return Err(bad_capacity());
+        }
         let last = u64::from_be_bytes(d[0..8].try_into().unwrap());
         let sector = u32::from_be_bytes(d[8..12].try_into().unwrap());
         checked_capacity(last, sector)
@@ -287,7 +347,10 @@ impl IscsiInitiatorClient {
         let mut cdb = [0u8; 16];
         cdb[0] = 0x25;
         let d = self.scsi(cdb, 8, &[])?;
-        let last = u32::from_be_bytes(d[0..4].try_into().unwrap()) as u64;
+        if d.len() < 8 {
+            return Err(bad_capacity());
+        }
+        let last = u32::from_be_bytes(d[0..4].try_into().unwrap());
         let sector = u32::from_be_bytes(d[4..8].try_into().unwrap());
         let (n, s) = checked_capacity(last as u64, sector)?;
         Ok((u32::try_from(n).map_err(|_| bad_capacity())?, s))
@@ -298,7 +361,7 @@ impl IscsiInitiatorClient {
         cdb[0] = 0x88; // READ(16)
         cdb[2..10].copy_from_slice(&lba.to_be_bytes());
         cdb[10..14].copy_from_slice(&blocks.to_be_bytes());
-        self.scsi(cdb, blocks * sector_size, &[])
+        self.scsi(cdb, (blocks as u64) * (sector_size as u64), &[])
     }
 
     /// Queues every `(lba, blocks)` read at once, like Windows does for sequential I/O, and returns

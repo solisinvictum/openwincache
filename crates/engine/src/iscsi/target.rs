@@ -1,6 +1,7 @@
 //! Loopback RFC 3720 iSCSI target server bound to `127.0.0.1:<port>`.
 
 use crate::engine::CacheEngine;
+use crate::iscsi::chap;
 use crate::iscsi::pdu::*;
 use crate::iscsi::scsi::{self, ScsiAction, STATUS_GOOD};
 use crate::iscsi::timing;
@@ -12,12 +13,42 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CMD_WINDOW: u32 = 32;
 
 /// How long a sequencer wait sleeps before re-checking stop/failure flags.
 const SEQ_POLL: Duration = Duration::from_millis(100);
+
+/// Upper bound for concurrently accepted TCP connections (finding 21): any local user can open
+/// loopback sockets; without a cap each accept spawns a thread and pins a cloned socket.
+const MAX_TOTAL_CONNS: usize = 64;
+
+/// Upper bound for PDUs queued while a WRITE waits for Data-Out (finding 20).
+const MAX_PENDING: usize = 256;
+
+/// A WRITE whose R2T gets no Data-Out progress for this long fails the connection (finding 19).
+const DATA_OUT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// CHAP (RFC 1994 / RFC 3720 11.3.3, MD5) credentials of the target. When set, every login must
+/// prove the secret with a CHAP_R before the full-feature phase is reached.
+pub struct ChapConfig {
+    pub username: String,
+    pub secret: Vec<u8>,
+}
+
+/// CHAP progress of one connection's login (security negotiation stage).
+#[derive(Clone, PartialEq, Eq)]
+enum ChapState {
+    /// No AuthMethod agreed yet.
+    Idle,
+    /// AuthMethod=CHAP agreed; waiting for CHAP_A.
+    MethodAgreed,
+    /// CHAP_I/CHAP_C sent; waiting for CHAP_N/CHAP_R.
+    Challenged { id: u8, challenge: Vec<u8> },
+    /// The initiator proved the secret.
+    Done,
+}
 
 /// Sequencer state of one session (all connections).
 #[derive(Default)]
@@ -53,6 +84,9 @@ struct Session {
     reads: AtomicUsize,
     failed: AtomicBool,
     conns: Mutex<Vec<Weak<ConnShared>>>,
+    /// ISID of the leading login: additional connections (TSIH != 0) must present the same ISID
+    /// or the login is rejected (finding 14).
+    isid: [u8; 6],
     /// MaxConnections negotiated by the leading login (1 if the initiator did not offer it).
     max_conns: AtomicU32,
     /// MaxBurstLength negotiated by the leading login; session-wide, so R2Ts on every
@@ -78,7 +112,7 @@ enum Turn {
 }
 
 impl Session {
-    fn new(initial_exp: u32, engine: Arc<CacheEngine>) -> Self {
+    fn new(initial_exp: u32, isid: [u8; 6], engine: Arc<CacheEngine>) -> Self {
         engine.iscsi_sessions.fetch_add(1, Ordering::Relaxed);
         Session {
             exp_cmd_sn: AtomicU32::new(initial_exp),
@@ -87,6 +121,7 @@ impl Session {
             reads: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             conns: Mutex::new(Vec::new()),
+            isid,
             max_conns: AtomicU32::new(1),
             max_burst_len: AtomicUsize::new(1_048_576),
             engine,
@@ -146,8 +181,10 @@ impl Session {
         if !st.synced {
             st.synced = true;
             // Only while the session has a single connection: with more, CmdSN+1 may simply
-            // have overtaken the first command on another connection.
-            if sn == st.exp.wrapping_add(1) && self.live_conns() <= 1 {
+            // have overtaken the first command on another connection. A first CmdSN up to
+            // MaxCmdSN ahead is adopted instead of deadlocking the connection (finding 26).
+            let d = sn.wrapping_sub(st.exp) as i32;
+            if d > 0 && d <= CMD_WINDOW as i32 && self.live_conns() <= 1 {
                 st.exp = sn;
                 self.exp_cmd_sn.store(sn, Ordering::Release);
             }
@@ -163,7 +200,7 @@ impl Session {
             if d < 0 {
                 return Ok(Turn::Unordered);
             }
-            if d as u32 > 4 * CMD_WINDOW {
+            if d as u32 > CMD_WINDOW {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "CmdSN far beyond MaxCmdSN"));
             }
             self.cv.wait_for(st, SEQ_POLL);
@@ -236,6 +273,12 @@ impl Session {
         self.seq.lock().abort_epoch
     }
 
+    /// True for a non-immediate CmdSN older than ExpCmdSN: a stale/duplicate command that must
+    /// not be executed again (finding 29).
+    fn is_stale(&self, cmd_sn: u32) -> bool {
+        (cmd_sn.wrapping_sub(self.exp_cmd_sn()) as i32) < 0
+    }
+
     /// True if a TMF since `epoch` aborted the task `itt` (or all tasks).
     fn aborted_since(&self, epoch: u64, itt: u32) -> bool {
         let st = self.seq.lock();
@@ -258,24 +301,26 @@ impl Drop for ExclusiveGuard<'_> {
 /// Sessions by TSIH. Entries are weak, so a session disappears once its last connection is gone.
 #[derive(Default)]
 struct SessionTable {
-    next_tsih: u16,
     map: HashMap<u16, Weak<Session>>,
 }
 
 type Sessions = Arc<Mutex<SessionTable>>;
 
 impl SessionTable {
-    fn create(&mut self, initial_exp: u32, engine: Arc<CacheEngine>) -> (u16, Arc<Session>) {
+    /// Creates a session with a random, non-zero, unused TSIH. The search is bounded (finding
+    /// 27): `None` when the 16-bit TSIH space is exhausted, so logins fail instead of spinning.
+    fn create(&mut self, initial_exp: u32, isid: [u8; 6], engine: Arc<CacheEngine>) -> Option<(u16, Arc<Session>)> {
         self.map.retain(|_, w| w.strong_count() > 0);
-        loop {
-            self.next_tsih = self.next_tsih.wrapping_add(1);
-            if self.next_tsih != 0 && !self.map.contains_key(&self.next_tsih) {
-                break;
+        let mut rng = rand::thread_rng();
+        for _ in 0..u16::MAX as usize {
+            let cand = rand::Rng::gen_range(&mut rng, 1..=u16::MAX);
+            if !self.map.contains_key(&cand) {
+                let s = Arc::new(Session::new(initial_exp, isid, engine));
+                self.map.insert(cand, Arc::downgrade(&s));
+                return Some((cand, s));
             }
         }
-        let s = Arc::new(Session::new(initial_exp, engine));
-        self.map.insert(self.next_tsih, Arc::downgrade(&s));
-        (self.next_tsih, s)
+        None
     }
     fn get(&self, tsih: u16) -> Option<Arc<Session>> {
         self.map.get(&tsih).and_then(Weak::upgrade)
@@ -315,6 +360,17 @@ impl IscsiTargetServer {
         target_iqn: impl Into<String>,
         engine: Arc<CacheEngine>,
     ) -> io::Result<Self> {
+        Self::start_with_chap(bind_addr, target_iqn, engine, None)
+    }
+
+    /// Like [`Self::start`], but with optional CHAP authentication: when `chap` is set, every
+    /// login must answer the per-login challenge with a correct CHAP_R (finding 2).
+    pub fn start_with_chap(
+        bind_addr: SocketAddr,
+        target_iqn: impl Into<String>,
+        engine: Arc<CacheEngine>,
+        chap: Option<ChapConfig>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -327,6 +383,7 @@ impl IscsiTargetServer {
         let sessions: Sessions = Arc::new(Mutex::new(SessionTable::default()));
         let max_conns = Arc::new(AtomicU32::new(max_connections_setting()));
         let max_conns_c = max_conns.clone();
+        let chap = chap.map(Arc::new);
 
         let accept_thread = std::thread::Builder::new()
             .name("owc-iscsi-accept".into())
@@ -336,6 +393,12 @@ impl IscsiTargetServer {
                 while !stop_c.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            // Cap concurrent connections (finding 21): excess sockets are dropped
+                            // before a thread and a cloned handle are spent on them.
+                            if active_c.lock().len() >= MAX_TOTAL_CONNS {
+                                drop(stream);
+                                continue;
+                            }
                             tune_loopback_socket(&stream);
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -351,11 +414,12 @@ impl IscsiTargetServer {
                             let active_rm = active_c.clone();
                             let sess = sessions.clone();
                             let mc = max_conns_c.clone();
+                            let chap_c = chap.clone();
                             workers.retain(|w| !w.is_finished());
                             if let Ok(j) = std::thread::Builder::new()
                                 .name("owc-iscsi-conn".into())
                                 .spawn(move || {
-                                    serve_connection(stream, eng, st, iqn, addr_s, sess, mc);
+                                    serve_connection(stream, eng, st, iqn, addr_s, sess, mc, chap_c);
                                     active_rm.lock().retain(|(id, _)| *id != conn_id);
                                 })
                             {
@@ -622,6 +686,12 @@ struct ConnState {
     max_conns: Arc<AtomicU32>,
     /// This connection created the session (its login negotiates session-wide keys).
     leading: bool,
+    /// CHAP configuration of the target; `None` = no authentication (legacy behaviour).
+    chap: Option<Arc<ChapConfig>>,
+    /// CHAP progress of this connection's login.
+    chap_state: ChapState,
+    /// TargetPortalGroupTag was sent (RFC 7143: in the first Login Response of a Normal session).
+    tpgt_sent: bool,
 }
 
 impl ConnState {
@@ -674,6 +744,10 @@ fn send_tmf_resp(stream: &mut TcpStream, cs: &mut ConnState, pdu: &Pdu, response
 
 /// Returns the job for a SCSI command that can take the READ fast path (LUN 0, in range).
 fn fast_read_job(engine: &CacheEngine, cs: &ConnState, req: &Pdu, wait_ns: u64) -> Option<ReadJob> {
+    // Discovery sessions never take the data path (finding 28).
+    if cs.discovery {
+        return None;
+    }
     let cdb: [u8; 16] = req.bhs[32..48].try_into().unwrap();
     let sector = engine.sector_size().max(512) as u64;
     let ScsiAction::Read { offset, len } = scsi::parse_transfer(&cdb, sector) else {
@@ -681,7 +755,7 @@ fn fast_read_job(engine: &CacheEngine, cs: &ConnState, req: &Pdu, wait_ns: u64) 
     };
     let lun = req.lun();
     let lun_num = (lun >> 48) & 0x3FFF;
-    if lun_num != 0 || len == 0 || !offset.checked_add(len as u64).is_some_and(|e| e <= engine.hdd_capacity()) {
+    if lun_num != 0 || len == 0 || len > scsi::MAX_TRANSFER || !offset.checked_add(len as u64).is_some_and(|e| e <= engine.hdd_capacity()) {
         return None;
     }
     Some(ReadJob {
@@ -871,6 +945,7 @@ fn serve_connection(
     listen_addr: String,
     sessions: Sessions,
     max_conns: Arc<AtomicU32>,
+    chap: Option<Arc<ChapConfig>>,
 ) {
     let (tx, ctl) = match (stream.try_clone(), stream.try_clone()) {
         (Ok(a), Ok(b)) => (a, b),
@@ -902,6 +977,9 @@ fn serve_connection(
         tsih: 0,
         max_conns,
         leading: false,
+        chap,
+        chap_state: ChapState::Idle,
+        tpgt_sent: false,
     };
     let mut sess: Option<Arc<Session>> = None;
     // Clean exit via Logout; `close_session` = logout reason 0 (close the whole session).
@@ -943,6 +1021,14 @@ fn serve_connection(
             continue;
         }
         let cmd_sn = takes_cmd_sn(&pdu).then(|| pdu.u32_at(24));
+
+        // Stale/duplicate CmdSNs older than ExpCmdSN are not executed again (finding 29);
+        // immediate PDUs (cmd_sn == None) still run.
+        if let (Some(sn), Some(s)) = (cmd_sn, sess.as_ref()) {
+            if s.is_stale(sn) {
+                continue;
+            }
+        }
 
         // READ fast path.
         if pdu.opcode() == OP_SCSI_CMD {
@@ -1067,13 +1153,30 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
     let mut offered_first_burst: Option<usize> = None;
     let mut negotiated_max_conns: Option<u32> = None;
     let mut offered_max_burst: Option<usize> = None;
+    let mut offered_target_name: Option<String> = None;
+    let mut auth_refused = false;
     for (k, v) in &kvs {
         match k.as_str() {
             "SessionType" => {
                 cs.discovery = v.eq_ignore_ascii_case("Discovery");
             }
+            "TargetName" => {
+                offered_target_name = Some(v.clone());
+            }
             "AuthMethod" => {
-                out_kv.push(("AuthMethod", "None".into()));
+                if cs.chap.is_some() {
+                    // With CHAP configured nothing else is accepted (finding 2).
+                    if v.split(',').any(|m| m.trim().eq_ignore_ascii_case("CHAP")) {
+                        if cs.chap_state == ChapState::Idle {
+                            cs.chap_state = ChapState::MethodAgreed;
+                        }
+                        out_kv.push(("AuthMethod", "CHAP".into()));
+                    } else {
+                        auth_refused = true;
+                    }
+                } else {
+                    out_kv.push(("AuthMethod", "None".into()));
+                }
             }
             "MaxRecvDataSegmentLength" => {
                 if let Ok(n) = v.parse::<usize>() {
@@ -1117,32 +1220,95 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
             out_kv.push(("FirstBurstLength", negotiated_fb.to_string()));
         }
     }
-    if csg == 1 && transit {
+    if !cs.discovery && !cs.tpgt_sent && (csg == 0 || transit) {
         out_kv.push(("TargetPortalGroupTag", "1".into()));
+        cs.tpgt_sent = true;
+    }
+    if csg == 1 && transit {
         if !out_kv.iter().any(|(k, _)| *k == "MaxRecvDataSegmentLength") {
             out_kv.push(("MaxRecvDataSegmentLength", "1048576".into()));
         }
     }
 
+    // Login status (class, detail) when the login is rejected; None = accept.
+    let mut reject: Option<(u8, u8)> = None;
+
+    // A Normal session must address our IQN (finding 2).
+    if !cs.discovery {
+        if let Some(tn) = &offered_target_name {
+            if tn != &cs.target_iqn {
+                reject = Some((2, 0x03)); // initiator error: target not found
+            }
+        }
+    }
+
+    // CHAP (finding 2, RFC 7143 12.1.3): with a configured secret the security stage must be
+    // completed with a correct CHAP_R before the login may leave it; the operational stage and
+    // the session binding are only reachable afterwards.
+    if let (Some(cfg), None) = (cs.chap.clone(), reject) {
+        let get = |key: &str| kvs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        if auth_refused || (csg != 0 && cs.chap_state != ChapState::Done) {
+            reject = Some((2, 1)); // authentication failure
+        } else if csg == 0 {
+            if let Some(r) = get("CHAP_R") {
+                let ok = match (&cs.chap_state, chap::decode_hex(r), get("CHAP_N")) {
+                    (ChapState::Challenged { id, challenge }, Some(resp), Some(_name)) => {
+                        chap::ct_eq(&resp, &chap::response(*id, &cfg.secret, challenge))
+                    }
+                    _ => false,
+                };
+                if ok {
+                    cs.chap_state = ChapState::Done;
+                } else {
+                    reject = Some((2, 1));
+                }
+            } else if let Some(a) = get("CHAP_A") {
+                if cs.chap_state != ChapState::MethodAgreed
+                    || !a.split(',').any(|x| x.trim() == chap::CHAP_ALG_MD5)
+                {
+                    reject = Some((2, 1));
+                } else {
+                    use rand::Rng;
+                    let mut rng = rand::thread_rng();
+                    let id: u8 = rng.gen();
+                    let mut challenge = vec![0u8; chap::CHALLENGE_LEN];
+                    rng.fill(&mut challenge[..]);
+                    out_kv.push(("CHAP_A", chap::CHAP_ALG_MD5.into()));
+                    out_kv.push(("CHAP_I", id.to_string()));
+                    out_kv.push(("CHAP_C", chap::encode_hex(&challenge)));
+                    cs.chap_state = ChapState::Challenged { id, challenge };
+                }
+            }
+        }
+    }
+    let authenticated = cs.chap.is_none() || cs.chap_state == ChapState::Done;
+    // In the security stage the target stays (T=0) until the initiator is authenticated.
+    let transit = transit && authenticated;
+
     // Session binding: TSIH 0 starts a new session, anything else adds this connection to it.
-    // Login status detail for class 2 (initiator error) when the login is rejected.
-    let mut reject: Option<u8> = None;
-    if cs.tsih == 0 {
+    if reject.is_none() && authenticated && cs.tsih == 0 {
         let req_tsih = req.u16_at(14);
         if req_tsih == 0 {
-            let (tsih, s) = cs.sessions.lock().create(cs.exp_cmd_sn(), cs.engine.clone());
-            let _ = s.try_attach(&cs.sh);
-            cs.tsih = tsih;
-            cs.leading = true;
-            let _ = cs.sh.sess.set(s);
+            match cs.sessions.lock().create(cs.exp_cmd_sn(), req.isid(), cs.engine.clone()) {
+                Some((tsih, s)) => {
+                    let _ = s.try_attach(&cs.sh);
+                    cs.tsih = tsih;
+                    cs.leading = true;
+                    let _ = cs.sh.sess.set(s);
+                }
+                // 0x0302: out of resources, the 16-bit TSIH space is exhausted (finding 27).
+                None => reject = Some((3, 0x02)),
+            }
         } else {
             let found = cs.sessions.lock().get(req_tsih);
             match found {
                 // 0x0A: session does not exist.
-                Some(s) if s.is_failed() => reject = Some(0x0A),
-                None => reject = Some(0x0A),
+                Some(s) if s.is_failed() => reject = Some((2, 0x0A)),
+                None => reject = Some((2, 0x0A)),
+                // Additional connections must present the leading login's ISID (finding 14).
+                Some(s) if s.isid != req.isid() => reject = Some((2, 0x0A)),
                 // 0x06: too many connections on this session.
-                Some(s) if !s.try_attach(&cs.sh) => reject = Some(0x06),
+                Some(s) if !s.try_attach(&cs.sh) => reject = Some((2, 0x06)),
                 Some(s) => {
                     cs.tsih = req_tsih;
                     let _ = cs.sh.sess.set(s);
@@ -1166,15 +1332,15 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
     let mut resp = Pdu::new(OP_LOGIN_RESP);
     resp.set_isid(&req.isid());
     resp.set_itt(req.itt());
-    if let Some(detail) = reject {
+    if let Some((class, detail)) = reject {
         resp.set_flags((csg << 2) | nsg);
-        resp.bhs[36] = 0x02;
+        resp.bhs[36] = class;
         resp.bhs[37] = detail;
         let sn = cs.next_stat_sn();
         resp.set_u32_at(24, sn);
         cs.put_cmd_sns(&mut resp);
         resp.write_to(stream)?;
-        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "login to an existing session rejected"));
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "login rejected"));
     }
     resp.set_flags((if transit { 0x80 } else { 0 }) | (csg << 2) | nsg);
     resp.set_u16_at(14, cs.tsih);
@@ -1186,7 +1352,7 @@ fn handle_login(stream: &mut TcpStream, cs: &mut ConnState, req: &Pdu) -> io::Re
     resp.data = encode_kv(&refs);
     resp.write_to(stream)?;
 
-    if transit && nsg == 3 {
+    if transit && nsg == 3 && authenticated && cs.tsih != 0 {
         cs.full_feature = true;
     }
     Ok(())
@@ -1231,6 +1397,13 @@ fn handle_scsi(
     let sector = engine.sector_size().max(512) as u64;
     let action = scsi::parse_transfer(&cdb, sector);
 
+    // Discovery sessions may not run data-bearing commands (finding 28).
+    if cs.discovery && matches!(action, ScsiAction::Read { .. } | ScsiAction::Write { .. } | ScsiAction::Unmap { .. }) {
+        let res = scsi::ScsiResult::check(0x05, 0x20, 0x00); // INVALID COMMAND OPERATION CODE
+        let max_seg = cs.max_recv_seg.max(4096);
+        return send_scsi_result(stream, &cs.sh, lun, itt, expected_len, max_seg, false, &res);
+    }
+
     // A TMF on another connection may abort this command while it waits for Data-Out.
     let sess = cs.session();
     let abort_epoch = sess.as_ref().map_or(0, |s| s.abort_epoch());
@@ -1242,6 +1415,20 @@ fn handle_scsi(
         _ => None,
     };
     if let Some(len) = data_out_len {
+        // Bound the transfer before allocating or waiting for Data-Out (findings 15/16): the
+        // CDB length can be up to 2 TiB, and Vec::reserve would abort the process on failure.
+        if len > scsi::MAX_TRANSFER {
+            let res = scsi::ScsiResult::check(0x05, 0x24, 0x00); // INVALID FIELD IN CDB
+            let max_seg = cs.max_recv_seg.max(4096);
+            return send_scsi_result(stream, &cs.sh, lun, itt, expected_len, max_seg, false, &res);
+        }
+        if let ScsiAction::Write { offset, .. } = action {
+            if !offset.checked_add(len as u64).is_some_and(|e| e <= engine.hdd_capacity()) {
+                let res = scsi::ScsiResult::check(0x05, 0x21, 0x00); // LBA OUT OF RANGE
+                let max_seg = cs.max_recv_seg.max(4096);
+                return send_scsi_result(stream, &cs.sh, lun, itt, expected_len, max_seg, false, &res);
+            }
+        }
         if len > 0 {
             if write_buf.capacity() < len {
                 write_buf.reserve(len - write_buf.len());
@@ -1249,11 +1436,12 @@ fn handle_scsi(
             write_buf.extend_from_slice(&req.data);
             if write_buf.len() < len {
                 let mut r2t_sn = 0u32;
-                let ttt = cs.ttt_gen.fetch_add(1, Ordering::Relaxed);
                 // Negotiated value is 4096..=1 MiB; never exceed it in an R2T.
                 let burst_max = cs.session().map_or(1_048_576, |s| s.max_burst_len.load(Ordering::Relaxed));
                 while write_buf.len() < len {
                     let remaining = (len - write_buf.len()).min(burst_max);
+                    // A unique TTT per R2T (finding 25).
+                    let ttt = cs.ttt_gen.fetch_add(1, Ordering::Relaxed);
                     let mut r2t = Pdu::new(OP_R2T);
                     r2t.set_final(true);
                     r2t.set_lun(lun);
@@ -1267,6 +1455,10 @@ fn handle_scsi(
                     r2t_sn += 1;
 
                     let mut seq_received = 0usize;
+                    let mut expected_dsn = 0u32;
+                    // Deadline for Data-Out progress: an initiator that ignores the R2T must not
+                    // hold the session-wide exclusive barrier forever (finding 19).
+                    let mut last_progress = Instant::now();
                     while seq_received < remaining {
                         let pdu = loop {
                             if stop.load(Ordering::SeqCst) || cs.sh.failed.load(Ordering::SeqCst) {
@@ -1275,6 +1467,9 @@ fn handle_scsi(
                             if aborted(&sess) {
                                 // Aborted tasks get no response (RFC 3720 10.6).
                                 return Ok(());
+                            }
+                            if last_progress.elapsed() >= DATA_OUT_TIMEOUT {
+                                return Err(io::Error::new(io::ErrorKind::TimedOut, "no Data-Out progress for R2T"));
                             }
                             match Pdu::read_from(stream) {
                                 Ok(p) => break p,
@@ -1287,6 +1482,19 @@ fn handle_scsi(
                                 if pdu.itt() != itt {
                                     continue;
                                 }
+                                // Validate echoed TTT, DataSN sequence, buffer offset and length
+                                // (finding 18); a violation closes the connection instead of
+                                // silently concatenating malformed data.
+                                if pdu.u32_at(20) != ttt
+                                    || pdu.u32_at(36) != expected_dsn
+                                    || pdu.u32_at(40) as usize != write_buf.len()
+                                    || pdu.data.is_empty()
+                                    || pdu.data.len() > remaining - seq_received
+                                {
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed Data-Out during R2T"));
+                                }
+                                last_progress = Instant::now();
+                                expected_dsn += 1;
                                 write_buf.extend_from_slice(&pdu.data);
                                 seq_received += pdu.data.len();
                                 if pdu.final_bit() {
@@ -1295,6 +1503,9 @@ fn handle_scsi(
                             }
                             OP_NOP_OUT | OP_TMF_REQ if !pdu.immediate() => {
                                 // Needs a later CmdSN turn; this command holds the current one.
+                                if pending.len() >= MAX_PENDING {
+                                    return Err(io::Error::new(io::ErrorKind::OutOfMemory, "pending queue full"));
+                                }
                                 pending.push_back(pdu);
                             }
                             OP_NOP_OUT => {
@@ -1303,6 +1514,15 @@ fn handle_scsi(
                             OP_TMF_REQ => {
                                 let func = pdu.flags() & 0x7F;
                                 let ref_itt = pdu.u32_at(20);
+                                // Mark the abort like the normal path so a WRITE waiting for
+                                // Data-Out on another connection wakes up (finding 22).
+                                if let Some(s) = &sess {
+                                    match func {
+                                        1 => s.mark_abort(Some(ref_itt)),
+                                        2..=7 => s.mark_abort(None),
+                                        _ => {}
+                                    }
+                                }
                                 send_tmf_resp(stream, cs, &pdu, 0x00)?;
                                 // ABORT TASK for this command, or a function that aborts all tasks.
                                 if (func == 1 && ref_itt == itt) || matches!(func, 2..=7) {
@@ -1311,6 +1531,9 @@ fn handle_scsi(
                             }
                             OP_SCSI_CMD | OP_TEXT_REQ | OP_LOGOUT_REQ => {
                                 // Windows msiscsi.sys may pipeline commands within MaxCmdSN while R2T is active.
+                                if pending.len() >= MAX_PENDING {
+                                    return Err(io::Error::new(io::ErrorKind::OutOfMemory, "pending queue full"));
+                                }
                                 pending.push_back(pdu);
                             }
                             _ => {
