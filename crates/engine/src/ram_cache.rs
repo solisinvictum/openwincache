@@ -387,18 +387,23 @@ impl Shard {
         if let Some(s) = self.take_standby() {
             return Some((s, true));
         }
-        for _ in 0..SCAN_EVICT_PROBES {
-            let from_small = !self.small.is_empty() && (self.small.len() >= self.small_target || self.main.is_empty());
-            let q = if from_small { &mut self.small } else { &mut self.main };
-            let s = q.pop_front()?;
-            let sl = &self.slots[s as usize];
-            let age = now_s.wrapping_sub(sl.last_use.load(Ordering::Relaxed));
-            if sl.dirty != 0 || age < SCAN_EVICT_AGE_SECS {
-                q.push_back(s);
-                continue;
+        // Probe the small queue first, then the main queue: a small queue whose fronts are all
+        // dirty or too young must not hide idle clean slots in the main queue.
+        for from_small in [true, false] {
+            for _ in 0..SCAN_EVICT_PROBES {
+                let q = if from_small { &mut self.small } else { &mut self.main };
+                let Some(s) = q.pop_front() else { break };
+                let sl = &self.slots[s as usize];
+                let age = now_s.wrapping_sub(sl.last_use.load(Ordering::Relaxed));
+                // Frequency credit keeps the S3FIFO second chance: such slots are not scan victims.
+                if sl.dirty != 0 || age < SCAN_EVICT_AGE_SECS || sl.freq.load(Ordering::Relaxed) != 0 {
+                    q.push_back(s);
+                    continue;
+                }
+                // Small-queue victims go to the ghost set as in `alloc_slot`.
+                self.evict_slot(s, from_small);
+                return Some((s, true));
             }
-            self.evict_slot(s, false);
-            return Some((s, true));
         }
         None
     }
@@ -1044,6 +1049,8 @@ impl RamCache {
         if mask == 0 {
             return None;
         }
+        // A read of dirty data is a use: keep the block out of scan eviction once it is clean.
+        sh.slots[s as usize].last_use.store(self.now_secs(), Ordering::Relaxed);
         let mut data = vec![0u8; self.block_size];
         copy_sectors(&mut data, sh.slot_bytes(s), mask);
         Some((mask, data))
@@ -1382,6 +1389,64 @@ mod tests {
         }
         let kept = (0..8u64).filter(|&h| c.try_read(h, 0, &mut b)).count();
         assert!(kept >= 6, "hot set evicted by scan: kept {kept}");
+    }
+
+    #[test]
+    fn scan_alloc_uses_main_queue_when_small_queue_is_young() {
+        let c = small_cache(64);
+        let e = c.epoch();
+        let mut b = vec![0u8; 4096];
+        // Read blocks get frequency credit; later fills promote them from small to main.
+        for blk in 0..64u64 {
+            assert!(c.fill(blk, 0, &pat(blk, 0), e, || true));
+            assert!(c.try_read(blk, 0, &mut b));
+        }
+        for blk in 1000..1064u64 {
+            c.fill(blk, 0, &pat(blk, 0), e, || true);
+        }
+        let now = 1000u32;
+        let mut tested = 0;
+        for shard in c.shards.iter() {
+            let mut sh = shard.write();
+            if sh.main.is_empty() || sh.small.len() < sh.small_target || !sh.free.is_empty() {
+                continue;
+            }
+            // Small queue: all used just now; main queue: clean, idle and without credit.
+            let small: Vec<u32> = sh.small.iter().copied().collect();
+            let main: Vec<u32> = sh.main.iter().copied().collect();
+            for s in &small {
+                sh.slots[*s as usize].last_use.store(now, Ordering::Relaxed);
+            }
+            for s in &main {
+                sh.slots[*s as usize].last_use.store(0, Ordering::Relaxed);
+                sh.slots[*s as usize].freq.store(0, Ordering::Relaxed);
+            }
+            let (s, evicted) = sh.alloc_slot_scan(now).expect("young small queue hid idle main-queue slots");
+            assert!(evicted && main.contains(&s), "victim {s} is not an idle main-queue slot");
+            tested += 1;
+        }
+        assert!(tested > 0, "no shard with a full small queue and a non-empty main queue");
+    }
+
+    #[test]
+    fn scan_alloc_keeps_slots_with_frequency_credit() {
+        let c = small_cache(64);
+        let e = c.epoch();
+        for blk in 0..64u64 {
+            assert!(c.fill(blk, 0, &pat(blk, 0), e, || true));
+        }
+        for shard in c.shards.iter() {
+            let mut sh = shard.write();
+            if !sh.free.is_empty() {
+                continue;
+            }
+            let all: Vec<u32> = sh.small.iter().chain(sh.main.iter()).copied().collect();
+            for s in &all {
+                sh.slots[*s as usize].last_use.store(0, Ordering::Relaxed);
+                sh.slots[*s as usize].freq.store(1, Ordering::Relaxed);
+            }
+            assert!(sh.alloc_slot_scan(1000).is_none(), "scan fill evicted a slot with frequency credit");
+        }
     }
 
     #[test]

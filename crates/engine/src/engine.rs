@@ -1275,9 +1275,6 @@ impl CacheEngine {
         let last = (end - 1) / bs;
         // Captured before any lower-tier read of this request: fences fills against clear/UNMAP.
         let epoch0 = l1.epoch();
-        // Reads of a sequential stream fill the L1 only into free or long unused slots.
-        let st = self.l1_seq.observe(offset, buf.len() as u64);
-        let scan = st.is_sequential && st.run_bytes >= L1_SCAN_MIN_RUN;
         let nblk = (last - first + 1) as usize;
         let mut hit_small = [false; 512];
         let mut hit_vec;
@@ -1299,6 +1296,14 @@ impl CacheEngine {
                 hit_bytes += e - s;
             }
         }
+        // Reads of a sequential stream fill the L1 only into free or long unused slots. Observed
+        // only when something must be filled, so pure RAM hits skip the global detector mutex
+        // (a stream continuing after hit-only requests restarts its run; reads >= 256 KiB count
+        // as a scan on their own).
+        let scan = hit_blocks < nblk as u64 && {
+            let st = self.l1_seq.observe(offset, buf.len() as u64);
+            st.is_sequential && st.run_bytes >= L1_SCAN_MIN_RUN
+        };
         // Pass 2: read the misses from the lower tiers. Miss runs separated only by L1 hits that
         // the SSD tier also holds are merged into one lower read: a scattered L1 hit pattern (e.g.
         // a sequential pass over a hot set larger than the L1) would otherwise split one large
@@ -1515,11 +1520,14 @@ impl CacheEngine {
             } else {
                 &buf[dst_range]
             };
-            if self.rules.action_for(b * bs, bs) == RuleAction::Exclude {
+            let rule = self.rules.action_for(b * bs, bs);
+            if rule == RuleAction::Exclude {
                 continue;
             }
             let v = vers[i];
-            l1.fill_ex(b, (bs0 - b * bs) as usize, src, epoch0, scan, || self.version_of(b) == v);
+            // Pinned blocks always get normal admission, also inside a scan.
+            let scan_fill = scan && rule != RuleAction::Pin;
+            l1.fill_ex(b, (bs0 - b * bs) as usize, src, epoch0, scan_fill, || self.version_of(b) == v);
         }
         Ok(())
     }
@@ -2742,6 +2750,8 @@ impl CacheEngine {
         if let Some(l1) = self.ram.as_ref() {
             l1.clear();
         }
+        // Stream runs from before the reset must not classify the first reads after it.
+        self.l1_seq.reset();
         self.journal.reset_empty();
         self.index_mutations.store(0, Ordering::SeqCst);
         self.flusher_ctx.index_dirty.store(false, Ordering::SeqCst);
