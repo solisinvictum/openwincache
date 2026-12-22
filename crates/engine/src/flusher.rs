@@ -123,6 +123,44 @@ pub fn coalesce_batch_aligned(items: &[BatchItem]) -> Vec<(u64, AlignedBuffer)> 
         .collect()
 }
 
+/// Conservative starting point for the per-run HDD positioning cost (seek + rotation, 2.5" USB HDD).
+pub const DRAIN_SEEK_US_INIT: u64 = 12_000;
+/// Conservative starting point for sequential HDD write bandwidth.
+pub const DRAIN_SEQ_BPS_INIT: u64 = 100_000_000;
+const DRAIN_SEEK_US_RANGE: (u64, u64) = (100, 100_000);
+const DRAIN_SEQ_BPS_RANGE: (u64, u64) = (5_000_000, 4_000_000_000);
+
+/// Estimated microseconds to write `bytes` spread over `runs` separate extents to the HDD.
+pub fn estimate_drain_us(bytes: u64, runs: u64, seek_us: u64, seq_bps: u64) -> u64 {
+    let transfer_us = (bytes as u128 * 1_000_000 / seq_bps.max(1) as u128) as u64;
+    runs.saturating_mul(seek_us).saturating_add(transfer_us)
+}
+
+/// Folds one measured flush (`runs` extents, `bytes`, `io_us` of HDD write + flush time) into the
+/// drain cost model. Large-run batches calibrate the bandwidth, many-run batches the per-run cost;
+/// mixed batches only update the term that dominates, so one equation never moves both unknowns.
+pub fn calibrate_drain_model(seek_us: u64, seq_bps: u64, runs: u64, bytes: u64, io_us: u64) -> (u64, u64) {
+    if runs == 0 || bytes == 0 || io_us == 0 {
+        return (seek_us, seq_bps);
+    }
+    let ewma = |old: u64, sample: u64| (old * 3 + sample) / 4;
+    let avg_run = bytes / runs;
+    if avg_run >= 1024 * 1024 && bytes >= 4 * 1024 * 1024 {
+        let seek_part = runs.saturating_mul(seek_us);
+        let xfer_us = io_us.saturating_sub(seek_part).max(io_us / 2).max(1);
+        let sample = (bytes as u128 * 1_000_000 / xfer_us as u128) as u64;
+        let bps = ewma(seq_bps, sample.clamp(DRAIN_SEQ_BPS_RANGE.0, DRAIN_SEQ_BPS_RANGE.1));
+        return (seek_us, bps);
+    }
+    if runs >= 8 && avg_run <= 256 * 1024 {
+        let xfer_us = (bytes as u128 * 1_000_000 / seq_bps.max(1) as u128) as u64;
+        let sample = io_us.saturating_sub(xfer_us) / runs;
+        let seek = ewma(seek_us, sample.clamp(DRAIN_SEEK_US_RANGE.0, DRAIN_SEEK_US_RANGE.1));
+        return (seek, seq_bps);
+    }
+    (seek_us, seq_bps)
+}
+
 fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -152,6 +190,9 @@ pub struct FlusherContext {
     pub bytes_flushed: AtomicU64,
     pub hdd_latency_ewma_us: AtomicU64,
     pub flusher_rate_bps: AtomicU64,
+    /// Drain cost model: calibrated per-run positioning cost (µs) and sequential bandwidth (B/s).
+    pub drain_seek_us: AtomicU64,
+    pub drain_seq_bps: AtomicU64,
     pub flush_lock: Mutex<()>,
     pub version_bump: Box<dyn Fn(u64) + Send + Sync>,
     pub promote_after_flush: Box<dyn Fn(u64) + Send + Sync>,
@@ -162,6 +203,28 @@ impl FlusherContext {
         let prev = self.hdd_latency_ewma_us.load(Ordering::Relaxed);
         let next = if prev == 0 { us } else { (prev * 7 + us) / 8 };
         self.hdd_latency_ewma_us.store(next, Ordering::Relaxed);
+    }
+
+    /// Estimated microseconds to drain the current dirty set to the HDD.
+    pub fn est_drain_us(&self) -> u64 {
+        let (bytes, runs) = self.journal.dirty_extent_stats();
+        estimate_drain_us(
+            bytes,
+            runs,
+            self.drain_seek_us.load(Ordering::Relaxed),
+            self.drain_seq_bps.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Drain-time limit in µs from the policy (`None` = disabled).
+    pub fn drain_limit_us(pol: &EnginePolicy) -> Option<u64> {
+        (pol.max_dirty_drain_secs > 0).then(|| pol.max_dirty_drain_secs as u64 * 1_000_000)
+    }
+
+    /// True if dirty data must not grow further: byte limit or estimated drain time reached.
+    pub fn dirty_over_limit(&self, max_dirty_bytes: u64, drain_limit_us: Option<u64>) -> bool {
+        self.journal.dirty_bytes() >= max_dirty_bytes
+            || drain_limit_us.is_some_and(|lim| self.est_drain_us() >= lim)
     }
 
     /// Lock-free fast-path wakeup for the background flusher when new writes arrive.
@@ -211,6 +274,7 @@ impl FlusherContext {
             let _hdd_write = self.regions.begin_hdd_write(&ranges)?;
             let t0 = Instant::now();
             let mut total_bytes = 0u64;
+            let mut io_us = 0u64;
             // Submit LBA-sorted aligned runs in pipelined sub-batches (up to 4 runs / ~8-16 MiB
             // per NCQ wave) so the HDD stays 100% streaming while foreground reads can still
             // interleave promptly between waves when `yield_on_fg` is enabled.
@@ -235,9 +299,21 @@ impl FlusherContext {
                 let per_op_us =
                     (io_t.elapsed().as_micros() as u64) / (ops.len().max(1) as u64);
                 self.record_hdd_latency_us(per_op_us.max(1));
+                io_us += io_t.elapsed().as_micros() as u64;
                 total_bytes += wave_bytes;
             }
+            let fl_t = Instant::now();
             self.hdd.flush()?;
+            io_us += fl_t.elapsed().as_micros() as u64;
+            let (seek, bps) = calibrate_drain_model(
+                self.drain_seek_us.load(Ordering::Relaxed),
+                self.drain_seq_bps.load(Ordering::Relaxed),
+                runs.len() as u64,
+                total_bytes,
+                io_us,
+            );
+            self.drain_seek_us.store(seek, Ordering::Relaxed);
+            self.drain_seq_bps.store(bps, Ordering::Relaxed);
             self.bytes_flushed.fetch_add(total_bytes, Ordering::Relaxed);
             let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
             self.flusher_rate_bps.store((total_bytes as f64 / elapsed) as u64, Ordering::Relaxed);
@@ -393,19 +469,26 @@ impl TrickleFlusher {
                 ctx.flusher_sleeping.store(false, Ordering::Release);
                 continue;
             }
-            let urgent = ctx.urgent.load(Ordering::Relaxed);
             let fill = ctx.journal.fill_pct();
             let pol = ctx.policy.read().clone();
+            // Treat a dirty set that already needs >= 3/4 of the drain budget as urgent, so the
+            // flusher sweeps at full speed before writers hit the backpressure limit.
+            if FlusherContext::drain_limit_us(&pol).is_some_and(|lim| ctx.est_drain_us() >= lim / 4 * 3) {
+                ctx.urgent.store(true, Ordering::Relaxed);
+            }
+            let urgent = ctx.urgent.load(Ordering::Relaxed);
 
             // Defer-write hold window: hold dirty overlays in the crash-safe SSD journal until the
             // oldest live write reaches `defer_write_secs`, so repeated overwrites coalesce into a
             // single final HDD write and short-lived temp files drop via UNMAP before hitting HDD.
-            // Bypass immediately under pressure (urgent, >=50% journal fill, or >=50% max dirty),
+            // Bypass immediately under pressure (urgent, >=50% journal fill, >=50% max dirty or
+            // >=50% of the drain-time budget),
             // when all overlays were UNMAP'd (reclaim ring with 0 HDD writes), or after recovery.
             if !urgent
                 && pol.defer_write_secs > 0
                 && fill < DEFER_HIGH_WATER_FILL_PCT
                 && ctx.journal.dirty_bytes() < pol.max_dirty_bytes / 2
+                && FlusherContext::drain_limit_us(&pol).is_none_or(|lim| ctx.est_drain_us() < lim / 2)
             {
                 if let Some(Some(oldest)) = ctx.journal.oldest_live_written_at() {
                     let defer = Duration::from_secs(pol.defer_write_secs as u64);
@@ -550,6 +633,41 @@ impl Drop for TrickleFlusher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_estimate_combines_seeks_and_transfer() {
+        // 1000 scattered runs at 12 ms + 4 MB at 100 MB/s = 12 s + 0.04 s
+        assert_eq!(estimate_drain_us(4_000_000, 1000, 12_000, 100_000_000), 12_040_000);
+        // purely sequential 9 GB at 100 MB/s = 90 s
+        assert_eq!(estimate_drain_us(9_000_000_000, 1, 0, 100_000_000), 90_000_000);
+        assert_eq!(estimate_drain_us(0, 0, 12_000, 100_000_000), 0);
+        assert_eq!(estimate_drain_us(1, u64::MAX, u64::MAX, 0), u64::MAX);
+    }
+
+    #[test]
+    fn drain_calibration_converges_and_separates_terms() {
+        let (mut seek, mut bps) = (DRAIN_SEEK_US_INIT, DRAIN_SEQ_BPS_INIT);
+        // Random 4 KiB batches on a disk with 5 ms per run and 150 MB/s.
+        for _ in 0..40 {
+            let (runs, bytes) = (2048u64, 2048 * 4096u64);
+            let io = runs * 5_000 + bytes * 1_000_000 / 150_000_000;
+            (seek, bps) = calibrate_drain_model(seek, bps, runs, bytes, io);
+        }
+        assert!((4_800..=5_300).contains(&seek), "seek {seek}");
+        assert_eq!(bps, DRAIN_SEQ_BPS_INIT, "small-run batches must not move bandwidth");
+        // Sequential 16 MiB batches in 4 MiB runs.
+        for _ in 0..40 {
+            let (runs, bytes) = (4u64, 16 * 1024 * 1024u64);
+            let io = runs * 5_000 + bytes * 1_000_000 / 150_000_000;
+            (seek, bps) = calibrate_drain_model(seek, bps, runs, bytes, io);
+        }
+        assert!((140_000_000..=160_000_000).contains(&bps), "bps {bps}");
+        assert!((4_800..=5_300).contains(&seek), "large-run batches must not move seek");
+        // Degenerate inputs never move the model; samples are clamped.
+        assert_eq!(calibrate_drain_model(seek, bps, 0, 0, 0), (seek, bps));
+        let (s2, _) = calibrate_drain_model(seek, bps, 100, 409_600, u64::MAX / 2);
+        assert!(s2 <= 100_000);
+    }
 
     #[test]
     fn coalesce_preserves_sequence_order_and_sorts_by_lba() {

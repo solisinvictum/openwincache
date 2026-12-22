@@ -708,6 +708,8 @@ impl CacheEngine {
             bytes_flushed: AtomicU64::new(0),
             hdd_latency_ewma_us: AtomicU64::new(0),
             flusher_rate_bps: AtomicU64::new(0),
+            drain_seek_us: AtomicU64::new(crate::flusher::DRAIN_SEEK_US_INIT),
+            drain_seq_bps: AtomicU64::new(crate::flusher::DRAIN_SEQ_BPS_INIT),
             flush_lock: Mutex::new(()),
             version_bump: Box::new(move |b| {
                 bv_for_flush[(b as usize) % VERSION_STRIPES].fetch_add(1, Ordering::SeqCst);
@@ -2293,7 +2295,10 @@ impl CacheEngine {
                 Ok(())
             }
             CacheMode::WriteBack => {
-                let max_dirty = self.flusher_ctx.policy.read().max_dirty_bytes;
+                let (max_dirty, drain_limit) = {
+                    let pol = self.flusher_ctx.policy.read();
+                    (pol.max_dirty_bytes, FlusherContext::drain_limit_us(&pol))
+                };
                 let max_chunk = self.journal.max_data_len();
                 let mut pos = 0usize;
                 while pos < data.len() {
@@ -2306,24 +2311,38 @@ impl CacheEngine {
                     let cur_dirty = self.journal.dirty_bytes();
                     if cur_dirty >= (max_dirty / 4).saturating_mul(3)
                         || self.journal.fill_pct() >= 70.0
+                        || drain_limit.is_some_and(|lim| self.flusher_ctx.est_drain_us() >= lim / 4 * 3)
                     {
                         self.flusher_ctx.signal_urgent();
                     }
 
-                    let mut wait_iters = 0u32;
-                    while self.journal.dirty_bytes() >= max_dirty {
+                    // Backpressure: hold the writer while the dirty set exceeds the byte limit or
+                    // its estimated HDD drain time exceeds `max_dirty_drain_secs`. While the
+                    // background flusher runs, only wait for it (a writer-side flush would just
+                    // queue behind `flush_lock` and add latency); flush inline only if it has made
+                    // no progress for `BG_STALL` (stuck/erroring flusher), surfacing HDD errors.
+                    const BG_STALL: Duration = Duration::from_secs(5);
+                    let mut stall_since: Option<(Instant, u64)> = None;
+                    while self.flusher_ctx.dirty_over_limit(max_dirty, drain_limit) {
                         let bg_active = !self.flusher_ctx.paused.load(Ordering::Relaxed)
                             && !self.shut_down.load(Ordering::Relaxed);
-                        if bg_active && wait_iters < 8 {
+                        let flushed = self.flusher_ctx.bytes_flushed.load(Ordering::Relaxed);
+                        let stalled = match stall_since {
+                            Some((t, f)) if f == flushed => t.elapsed() >= BG_STALL,
+                            _ => {
+                                stall_since = Some((Instant::now(), flushed));
+                                false
+                            }
+                        };
+                        if bg_active && !stalled {
                             self.flusher_ctx.signal_urgent();
                             self.flusher_ctx.wait_for_space(Duration::from_millis(25));
-                            wait_iters += 1;
                             continue;
                         }
                         if !self.flusher_ctx.flush_one_batch(8 * 1024 * 1024, false)? {
                             break;
                         }
-                        wait_iters = 0;
+                        stall_since = None;
                     }
 
                     let mut full_waits = 0u32;
@@ -3173,6 +3192,10 @@ impl CacheEngine {
             flusher_rate_mb_s: self.flusher_ctx.flusher_rate_bps.load(Ordering::Relaxed) as f64
                 / (1024.0 * 1024.0),
             hdd_latency_ewma_us: self.flusher_ctx.hdd_latency_ewma_us.load(Ordering::Relaxed),
+            est_drain_secs: self.flusher_ctx.est_drain_us() as f64 / 1e6,
+            dirty_runs: self.journal.dirty_runs(),
+            drain_seek_us: self.flusher_ctx.drain_seek_us.load(Ordering::Relaxed),
+            drain_seq_mb_s: self.flusher_ctx.drain_seq_bps.load(Ordering::Relaxed) as f64 / 1e6,
             ssd_latency_ewma_us: self.telemetry.ssd_latency_ewma_us.load(Ordering::Relaxed),
             hit_rate_pct: hit_rate,
             uptime_secs: self.started_at.elapsed().as_secs(),
