@@ -149,7 +149,11 @@ pub struct Superblock {
 }
 
 /// Byte offset of `drain_gap_costs` (zero padding in superblocks written before it existed).
+/// Directly behind the last scalar field (`encode` checks that the scalar fields end here).
+/// The table has no own length: changing `DRAIN_GAP_BUCKETS` or the class boundaries
+/// (`flusher::gap_bucket`) needs a new superblock version or a new offset.
 const DRAIN_GAP_COSTS_OFFSET: usize = 216;
+const _: () = assert!(DRAIN_GAP_COSTS_OFFSET + 8 * crate::flusher::DRAIN_GAP_BUCKETS <= SB_SIZE - 4);
 
 fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -267,6 +271,8 @@ impl Superblock {
             self.drain_seek_us,        // 200
             self.drain_seq_bps,        // 208
         ];
+        const { assert!(32 + 23 * 8 == DRAIN_GAP_COSTS_OFFSET) };
+        let _: &[u64; 23] = &fields; // a new scalar field must move DRAIN_GAP_COSTS_OFFSET
         for (i, f) in fields.iter().enumerate() {
             let o = 32 + i * 8;
             b[o..o + 8].copy_from_slice(&f.to_le_bytes());
