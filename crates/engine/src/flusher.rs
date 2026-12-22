@@ -201,6 +201,8 @@ pub struct FlusherContext {
     /// Batches flushed by the background flusher thread only: writer stall detection must not
     /// count other writers' inline flushes as background progress.
     pub bg_batches: AtomicU64,
+    /// Writes admitted by `dirty_backpressure` while still over the soft dirty limit.
+    pub bp_admitted_over_limit: AtomicU64,
     pub hdd_latency_ewma_us: AtomicU64,
     pub flusher_rate_bps: AtomicU64,
     /// Drain cost model: calibrated per-run positioning cost (µs) and sequential bandwidth (B/s).
