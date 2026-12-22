@@ -858,9 +858,9 @@ mod interleave {
     }
 }
 
-/// Merged lower reads over a scattered L1 hit pattern must keep deferred sectors: a dirty sector
-/// in a missed block is patched over the lower data, and a block with dirty sectors is never
-/// re-read from the lower tiers as part of a merge.
+/// Merged lower reads over a scattered L1 hit pattern must keep deferred sectors: a missed block
+/// is read from the lower tiers and patched with its deferred sectors, and a resident dirty block
+/// is served from the L1 (never merged as a gap).
 #[test]
 fn scattered_l1_hits_with_deferred_sectors() {
     if skip() {
@@ -868,7 +868,8 @@ fn scattered_l1_hits_with_deferred_sectors() {
     }
     for mode in [CacheMode::WriteThrough, CacheMode::WriteBack] {
         let (hdd, ssd) = devs(32, 16, true);
-        let eng = open(&hdd, &ssd, cfg(mode, true, 25));
+        // Long defer latency: the writes must still be deferred when the merged read runs.
+        let eng = open(&hdd, &ssd, EngineConfig { ram_defer_latency: Duration::from_secs(60), ..cfg(mode, true, 25) });
         let base = 4 * MIB;
         let mut want = pattern(9, MIB as usize);
         hdd.write_at(base, &want).unwrap();
@@ -876,13 +877,16 @@ fn scattered_l1_hits_with_deferred_sectors() {
             read_all(&eng, base + i * BS, BS as usize);
         }
         assert!(eng.wait_promotions_idle(Duration::from_secs(10)));
+        assert!(eng.telemetry().cache_used_bytes >= 8 * BS, "{mode:?}: hit blocks not in the L2");
         // Deferred sectors: one in a missed block, one in a resident block, one spanning both.
         for (at, seed) in [(3 * BS + 8192, 21u64), (4 * BS, 22), (7 * BS - 4096, 23)] {
             let p = pattern(seed, if seed == 23 { 8192 } else { 4096 });
             eng.write(base + at, &p, false).unwrap();
             want[at as usize..at as usize + p.len()].copy_from_slice(&p);
         }
+        assert!(eng.l1_dirty_bytes() > 0, "{mode:?}: writes were not deferred");
         assert!(read_all(&eng, base, MIB as usize) == want, "{mode:?}: first read");
+        assert!(eng.l1_dirty_bytes() > 0, "{mode:?}: writes flushed before the merged read finished");
         assert!(eng.telemetry().ram.merged_reads >= 1, "{mode:?}: no merged read");
         assert!(read_all(&eng, base + 512, MIB as usize - 1024) == want[512..MIB as usize - 512], "{mode:?}: second read");
         eng.shutdown().unwrap();
