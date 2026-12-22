@@ -130,6 +130,27 @@ mod imp {
         if n == 0 { 0.0 } else { ns as f64 / n as f64 / 1000.0 }
     }
 
+    /// Opens the log for appending without following a planted symlink/junction: this runs as
+    /// LocalSystem, a redirected path would let it append to an arbitrary file.
+    fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let f = o.open(path)?;
+            if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "timing log is a reparse point"));
+            }
+            return Ok(f);
+        }
+        #[allow(unreachable_code)]
+        o.open(path)
+    }
+
     fn dump_loop() {
         let path = log_path();
         if let Some(dir) = path.parent() {
@@ -205,7 +226,7 @@ mod imp {
             if lines.is_empty() {
                 continue;
             }
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            if let Ok(mut f) = open_log(&path) {
                 for l in lines {
                     let _ = writeln!(f, "{l}");
                 }

@@ -46,12 +46,28 @@ impl RotatingFile {
         if self.written < MAX_LOG_BYTES {
             return;
         }
-        self.file = None;
         let backup = self.path.with_extension("log.1");
         let _ = fs::remove_file(&backup);
-        let _ = fs::rename(&self.path, &backup);
-        self.file = OpenOptions::new().create(true).append(true).open(&self.path).ok();
-        self.written = 0;
+        match fs::rename(&self.path, &backup) {
+            Ok(()) => {
+                self.file = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+                self.written = 0;
+            }
+            Err(_) => {
+                // Rename failed (e.g. a holder without FILE_SHARE_DELETE): truncate the live file
+                // in place so it cannot grow unbounded while rotation keeps being retried.
+                let truncated = self.file.as_ref().map_or(Ok(()), |f| f.set_len(0));
+                match truncated {
+                    Ok(()) => self.written = 0,
+                    Err(_) => {
+                        // Truncate failed too: stop writing to the file (stderr still works) and
+                        // re-sync `written` from the real size so rotation is retried next write.
+                        self.file = None;
+                        self.written = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                    }
+                }
+            }
+        }
     }
 
     fn write_bytes(&mut self, buf: &[u8]) {

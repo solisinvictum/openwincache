@@ -177,7 +177,15 @@ fn build_cli_prod_config(args: &Args, disk_num: u32) -> Result<SetupConfig> {
     };
 
     let mode = if args.write_back { CacheMode::WriteBack } else { CacheMode::WriteThrough };
-    let cache_size_gb = ((args.prod_cache_mb + 1023) / 1024).max(1) as u32;
+    // Round up to whole GiB without overflow, then require the result to fit u32.
+    let rounded_gb = args
+        .prod_cache_mb
+        .checked_add(1023)
+        .ok_or_else(|| anyhow::anyhow!("--prod-cache-mb {} overflows the GiB rounding", args.prod_cache_mb))?
+        / 1024;
+    let cache_size_gb = u32::try_from(rounded_gb.max(1)).map_err(|_| {
+        anyhow::anyhow!("--prod-cache-mb {} yields {} GiB, which does not fit u32", args.prod_cache_mb, rounded_gb)
+    })?;
     Ok(SetupConfig {
         cache_backend,
         target_hdd_disk: disk_num,
