@@ -8,6 +8,17 @@ use std::sync::Arc;
 
 pub const SB_SIZE: usize = 4096;
 pub const SB_MAGIC: &[u8; 8] = b"OWC1SB\0\0";
+/// Marks a cache file that was created (or wiped) but not yet formatted. It never decodes as a
+/// superblock, so the engine formats such a file, while the open guard still recognises it as ours.
+pub const SB_BLANK_MAGIC: &[u8; 8] = b"OWC1NEW\0";
+
+/// The two superblock slots of a freshly created or wiped cache file: slot A carries the blank
+/// marker, slot B is zero.
+pub fn blank_header() -> AlignedBuffer {
+    let mut b = AlignedBuffer::new(2 * SB_SIZE);
+    b[..8].copy_from_slice(SB_BLANK_MAGIC);
+    b
+}
 pub const SB_VERSION_V1: u32 = 1;
 pub const SB_VERSION: u32 = 2;
 pub const FLAG_CLEAN_SHUTDOWN: u32 = 1;
@@ -406,11 +417,10 @@ impl SuperblockManager {
         Ok(())
     }
 
-    /// Wipes both superblocks (used when reformatting).
+    /// Wipes both superblocks (used when reformatting); slot A keeps the blank marker so the
+    /// file is still recognised as an OpenWinCache cache file.
     pub fn invalidate(&self) -> io::Result<()> {
-        let zero = AlignedBuffer::new(SB_SIZE);
-        self.store.write_at(0, &zero)?;
-        self.store.write_at(SB_SIZE as u64, &zero)?;
+        self.store.write_at(0, &blank_header())?;
         self.store.flush()?;
         *self.state.lock() = (0, 1);
         Ok(())
@@ -418,19 +428,16 @@ impl SuperblockManager {
 }
 
 /// Decides whether the first `2 * SB_SIZE` bytes of an existing file may belong to an
-/// OpenWinCache cache store: either slot carries the superblock magic, or both slots are zeroed
-/// (a cache file created but never formatted). Anything else is a foreign file that must not be
-/// resized or overwritten as cache storage.
+/// OpenWinCache cache store: either slot holds a valid (CRC-checked) superblock, or slot A carries
+/// the blank marker of a cache file created but never formatted. Anything else, including a
+/// zero-filled file, is a foreign file that must not be resized or overwritten as cache storage.
 pub fn header_is_owc_or_blank(header: &[u8]) -> bool {
     if header.len() < 2 * SB_SIZE {
         return false;
     }
     let slot_a = &header[..SB_SIZE];
     let slot_b = &header[SB_SIZE..2 * SB_SIZE];
-    if &slot_a[..8] == SB_MAGIC || &slot_b[..8] == SB_MAGIC {
-        return true;
-    }
-    header[..2 * SB_SIZE].iter().all(|&b| b == 0)
+    &slot_a[..8] == SB_BLANK_MAGIC || Superblock::decode(slot_a).is_some() || Superblock::decode(slot_b).is_some()
 }
 
 #[cfg(test)]
@@ -441,10 +448,15 @@ mod tests {
     #[test]
     fn header_check_accepts_owc_or_blank_only() {
         let mut h = vec![0u8; 2 * SB_SIZE];
-        assert!(header_is_owc_or_blank(&h));
-        assert!(!header_is_owc_or_blank(&h[..SB_SIZE]));
+        assert!(!header_is_owc_or_blank(&h), "zero-filled files are foreign");
+        assert!(header_is_owc_or_blank(&blank_header()));
+        assert!(!header_is_owc_or_blank(&blank_header()[..SB_SIZE]));
         h[SB_SIZE..SB_SIZE + 8].copy_from_slice(SB_MAGIC);
+        assert!(!header_is_owc_or_blank(&h), "magic without a valid CRC is foreign");
+        let sb = Superblock::layout(4 << 20, 65536, 12, 4096).unwrap();
+        h[SB_SIZE..].copy_from_slice(&sb.encode());
         assert!(header_is_owc_or_blank(&h));
+        assert!(Superblock::decode(&blank_header()[..SB_SIZE]).is_none());
         let mut foreign = b"127.0.0.1 localhost\r\n".to_vec();
         foreign.resize(2 * SB_SIZE, 0);
         assert!(!header_is_owc_or_blank(&foreign));

@@ -21,11 +21,14 @@ fn find_windows_kit_rc() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
         .collect();
     // Numeric order: "10.0.22621.0" is newer than "10.0.9.0" although it sorts lower as text.
+    // Purely numeric names rank above odd ones (e.g. "-insiders"); the full name breaks ties so
+    // the choice does not depend on read_dir order.
     versions.sort_by_key(|dir| {
-        dir.file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.split('.').map(|c| c.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>())
-            .unwrap_or_default()
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let parts: Vec<Option<u64>> = name.split('.').map(|c| c.parse::<u64>().ok()).collect();
+        let numeric = parts.iter().all(Option::is_some);
+        let nums: Vec<u64> = parts.into_iter().map(|c| c.unwrap_or(0)).collect();
+        (numeric, nums, name)
     });
     for dir in versions.into_iter().rev() {
         let rc = dir.join("x64").join("rc.exe");
@@ -45,10 +48,12 @@ fn embed_windows_resources() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.0".into());
+    // FileVersion takes up to four u16 parts; non-numeric parts like "beta" are skipped.
     let mut nums = ver
         .split(['.', '-'])
         .filter_map(|p| p.parse::<u16>().ok())
         .collect::<Vec<_>>();
+    nums.truncate(4);
     while nums.len() < 4 {
         nums.push(0);
     }

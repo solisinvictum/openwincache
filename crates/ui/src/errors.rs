@@ -59,10 +59,12 @@ fn parse_drives_from_label(label: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for token in inner.split(',').map(str::trim) {
+    for token in inner.split([',', ' ']).map(str::trim).filter(|t| !t.is_empty()) {
+        // Tolerate `G:\`; skip anything that is not a drive letter instead of dropping the list.
+        let token = token.strip_suffix('\\').unwrap_or(token);
         let b = token.as_bytes();
         if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
-            return Vec::new();
+            continue;
         }
         let norm = token.to_ascii_uppercase();
         if !out.contains(&norm) {
@@ -670,6 +672,15 @@ mod tests {
         cfg.target_hdd_disk = 9;
         cfg.target_hdd_label = "Disk 9 — Archive (F:, G:)".into();
         assert_eq!(cached_drive_letters(&disks, Some(&cfg)), vec!["F:", "G:"]);
+    }
+
+    #[test]
+    fn drive_label_parser_is_tolerant() {
+        assert_eq!(parse_drives_from_label("Disk 1 (D:, G:)"), vec!["D:", "G:"]);
+        assert_eq!(parse_drives_from_label("Disk 1 (d:, G:\\, h:)"), vec!["D:", "G:", "H:"]);
+        assert_eq!(parse_drives_from_label("Disk 1 (D: G:,)"), vec!["D:", "G:"]);
+        assert!(parse_drives_from_label("Samsung (NVMe)").is_empty());
+        assert!(parse_drives_from_label("Disk 1").is_empty());
     }
 
     #[test]

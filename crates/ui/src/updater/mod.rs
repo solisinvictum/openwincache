@@ -207,7 +207,11 @@ pub fn download_and_verify_update(
     let sums_url = update.checksums_url.as_ref().ok_or_else(no_sums)?;
     // Both URLs may come from the user-writable ui-state.json: they must point at this project's
     // own release assets, or any GitHub repo could serve a matching checksum file and installer.
-    if !is_own_release_asset_url(sums_url) || !is_own_release_asset_url(&asset.download_url) {
+    // Both must also belong to this very release: a checksum file of another release must never
+    // vouch for this installer.
+    let same_release = release_tag_of(sums_url).is_some_and(|t| t == update.tag_name)
+        && release_tag_of(&asset.download_url).is_some_and(|t| t == update.tag_name);
+    if !is_own_release_asset_url(sums_url) || !is_own_release_asset_url(&asset.download_url) || !same_release {
         return Err(t("The update download does not come from the OpenWinCache releases on GitHub. Open GitHub to download manually.").to_string());
     }
     let expected_sha256 = match http_get_bytes(sums_url, &user_agent(), None, false) {
@@ -388,8 +392,24 @@ fn is_own_release_asset_url(url: &str) -> bool {
         && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.contains(['?', '#', '\\', '%']))
 }
 
+/// The `<tag>` segment of a release asset URL of this project.
+fn release_tag_of(url: &str) -> Option<&str> {
+    let prefix = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/");
+    url.strip_prefix(&prefix)?.split('/').next()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_tag_is_extracted() {
+        use super::release_tag_of;
+        assert_eq!(
+            release_tag_of("https://github.com/openwincache/openwincache/releases/download/v0.3.0/SHA256SUMS.txt"),
+            Some("v0.3.0")
+        );
+        assert_eq!(release_tag_of("https://github.com/evil/openwincache/releases/download/v0.3.0/x"), None);
+    }
+
     #[test]
     fn release_asset_urls_are_pinned_to_this_repo() {
         use super::is_own_release_asset_url as ok;

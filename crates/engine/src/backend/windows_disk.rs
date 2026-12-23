@@ -1155,8 +1155,9 @@ impl CacheFileStore {
         if existing == 0 {
             // SetFileValidData exposes whatever the volume held before. A fresh file must not
             // start with a stale but valid superblock (e.g. of a deleted cache.owc), whose
-            // journal would then be replayed: zero both superblock slots.
-            store.write_at(0, &vec![0u8; 2 * crate::superblock::SB_SIZE])?;
+            // journal would then be replayed: overwrite both slots, slot A with the blank marker
+            // (recognised by the open guard, never decoded as a superblock).
+            store.write_at(0, &crate::superblock::blank_header())?;
             store.flush()?;
         }
         Ok(store)

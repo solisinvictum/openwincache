@@ -62,11 +62,26 @@ pub fn save(path: &Path, prefs: &UiPrefs) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(prefs)?;
     // Write a sibling temp file and rename it over prefs.json: a crash mid-write never leaves a
     // truncated file (which would silently reset the language), and the tray never reads half.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    // Per-process temp name: UI and tray saving at once never write into the same temp file.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let written = (|| {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        // Durable before the rename, so a power loss cannot expose an empty prefs.json.
+        f.sync_all()
+    })();
+    let renamed = written.and_then(|()| {
+        std::fs::rename(&tmp, path).or_else(|_| {
+            // The other process may briefly hold prefs.json open: retry once.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::rename(&tmp, path)
+        })
+    });
+    if renamed.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    renamed
 }
 
 #[cfg(test)]
