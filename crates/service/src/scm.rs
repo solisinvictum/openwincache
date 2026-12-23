@@ -63,12 +63,12 @@ fn set_status(handle: isize, state: u32, accept: u32, exit_code: u32, checkpoint
         return;
     }
     let mut last = LAST_STATE.lock();
-    if state_rank(state) < state_rank(*last) || *last == SERVICE_STOPPED.0 {
+    if state_rank(state) < state_rank(*last) {
         // e.g. a START_PENDING bump racing notify_running, or a late stop heartbeat after
-        // SERVICE_STOPPED: reporting it would hide STOP/PRESHUTDOWN from the SCM.
+        // SERVICE_STOPPED: reporting it would hide STOP/PRESHUTDOWN from the SCM. Same-rank
+        // reports (checkpoint bumps, a final STOPPED with its exit code) still go through.
         return;
     }
-    *last = state;
     let st = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE(state),
@@ -78,8 +78,10 @@ fn set_status(handle: isize, state: u32, accept: u32, exit_code: u32, checkpoint
         dwCheckPoint: checkpoint,
         dwWaitHint: wait_hint_ms,
     };
-    unsafe {
-        let _ = SetServiceStatus(SERVICE_STATUS_HANDLE(handle as *mut c_void), &st);
+    // Only a report the SCM accepted raises the floor; a failed one must not block a retry.
+    match unsafe { SetServiceStatus(SERVICE_STATUS_HANDLE(handle as *mut c_void), &st) } {
+        Ok(()) => *last = state,
+        Err(e) => tracing::warn!(state, error = %e, "SetServiceStatus failed"),
     }
 }
 

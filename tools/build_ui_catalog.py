@@ -247,6 +247,7 @@ T.update({
     "Scanning \"{folder}\"": "Verificando \"{folder}\"",
     "Setup prompt was cancelled. Select Install now whenever you're ready.":
         "A solicitação de instalação foi cancelada. Selecione Instalar agora quando estiver pronto.",
+    "Setup could not be started (internal error).": "Não foi possível iniciar a instalação (erro interno).",
     "Smart-capped": "Limite inteligente",
     "Starting OpenWinCache…": "Iniciando o OpenWinCache…",
     "Starting the virtual sandbox…": "Iniciando o sandbox virtual…",

@@ -250,6 +250,16 @@ fn saved_cache_gb_on_volume(cfg: Option<&SetupConfig>, drive_letter: &str) -> i3
 /// The sandbox service next to this UI. No bare-name fallback: a PATH lookup would run whatever
 /// `openwincache-svc.exe` a user-writable PATH entry provides, possibly from an elevated UI.
 fn find_service_exe() -> Option<PathBuf> {
+    // An elevated UI spawns the sandbox service elevated: only the installed copy is trusted then.
+    if elevation::is_elevated() {
+        if let Ok(found) = openwincache_protocol::svcctl::trusted_install_exe("openwincache-svc.exe") {
+            if found.is_some() {
+                return found;
+            }
+            return sibling_exe("openwincache-svc.exe");
+        }
+        return None;
+    }
     sibling_exe("openwincache-svc.exe")
 }
 
@@ -1278,8 +1288,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let pipe_now = pipe_cancel.lock().clone();
             let nudge = tel_nudge.clone();
             let spawned = std::thread::Builder::new().name("owc-prewarm-cancel".into()).spawn(move || {
+                // Cleared on unwind too, or a panic would disable Cancel for good.
+                struct Release;
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        CANCEL_IN_FLIGHT.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _release = Release;
                 let _ = pipe::request(&pipe_now, &IpcRequest::CancelPrewarm, Duration::from_secs(5));
-                CANCEL_IN_FLIGHT.store(false, Ordering::SeqCst);
                 nudge.notify();
             });
             if spawned.is_err() {
@@ -3029,7 +3046,8 @@ fn spawn_launch_installer(
     let rt_done = rt.clone();
     let weak_err = weak.clone();
     let spawned = std::thread::Builder::new().name("owc-launch-setup".into()).spawn(move || {
-        let res = updater::http::launch_installer(&exe_path, &expected_sha256);
+        let res = std::panic::catch_unwind(|| updater::http::launch_installer(&exe_path, &expected_sha256))
+            .unwrap_or_else(|_| Err(t("Setup could not be started (internal error).").to_string()));
         if !matches!(res, Ok(updater::http::LaunchOutcome::Launched)) {
             rt_done.lock().launching = false;
         }

@@ -168,16 +168,14 @@ fn sibling_exe(name: &str) -> PathBuf {
 /// The command-line helper is elevated through UAC, so it is only taken from the directory of the
 /// installed service (admin-only by construction), never from wherever this tray happens to run.
 fn trusted_cli_exe() -> Result<PathBuf, String> {
-    let dir = openwincache_protocol::svcctl::installed_service_dir()
-        .ok_or_else(|| t("OpenWinCache service is not installed").to_string())?;
-    let exe = dir.join("openwincache-cli.exe");
-    if !exe.is_file() {
-        return Err(tf(
+    match openwincache_protocol::svcctl::trusted_install_exe("openwincache-cli.exe") {
+        Ok(Some(exe)) => Ok(exe),
+        Ok(None) => Err(t("OpenWinCache service is not installed").to_string()),
+        Err(e) => Err(tf(
             "The OpenWinCache helper {path} is missing. Please reinstall OpenWinCache.",
-            &[("path", &exe.display().to_string())],
-        ));
+            &[("path", &e.to_string())],
+        )),
     }
-    Ok(exe)
 }
 
 fn post(msg: u32, wparam: usize) {
@@ -471,7 +469,26 @@ fn open_ui(hwnd: HWND) {
         instance::signal(instance::UI_SHOW_EVENT);
         return;
     }
-    let exe = sibling_exe("openwincache-ui.exe");
+    // An elevated tray would start the UI elevated too: then only the installed copy is trusted.
+    let exe = if openwincache_protocol::pipe::is_current_process_elevated() {
+        match openwincache_protocol::svcctl::trusted_install_exe("openwincache-ui.exe") {
+            Ok(Some(p)) => p,
+            Ok(None) => sibling_exe("openwincache-ui.exe"),
+            Err(e) => {
+                message_box(
+                    hwnd,
+                    &tf(
+                        "The OpenWinCache helper {path} is missing. Please reinstall OpenWinCache.",
+                        &[("path", &e.to_string())],
+                    ),
+                    MB_OK | MB_ICONERROR,
+                );
+                return;
+            }
+        }
+    } else {
+        sibling_exe("openwincache-ui.exe")
+    };
     if let Err(e) = std::process::Command::new(&exe).spawn() {
         message_box(
             hwnd,

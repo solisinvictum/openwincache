@@ -103,14 +103,19 @@ pub fn relaunch_as_admin(owner_hwnd: isize) -> ElevateOutcome {
     };
     // With the service installed, only the copy in its (admin-only) directory may be elevated: a
     // UI started from a user-writable folder could be swapped under its own running image.
-    if let Some(dir) = openwincache_protocol::svcctl::installed_service_dir() {
-        if !exe.parent().is_some_and(|p| openwincache_protocol::svcctl::same_dir(p, &dir)) {
-            return ElevateOutcome::Failed(format!(
-                "Refusing to elevate {}: only the installed copy in {} can be run as administrator",
-                exe.display(),
-                dir.display()
-            ));
+    match openwincache_protocol::svcctl::installed_service_dir() {
+        Ok(Some(dir)) => {
+            if !exe.parent().is_some_and(|p| openwincache_protocol::svcctl::same_dir(p, &dir)) {
+                return ElevateOutcome::Failed(format!(
+                    "Refusing to elevate {}: only the installed copy in {} can be run as administrator",
+                    exe.display(),
+                    dir.display()
+                ));
+            }
         }
+        Ok(None) => {}
+        // Installed, but its directory is unknown: fail closed.
+        Err(e) => return ElevateOutcome::Failed(format!("Could not verify the installed OpenWinCache: {e}")),
     }
 
     // args_os: std::env::args() panics on a command line that is not valid UTF-16.
