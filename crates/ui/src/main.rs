@@ -228,7 +228,9 @@ fn max_cache_gb_with_existing(free_bytes: u64, existing_gb: i32) -> i32 {
 
 fn existing_cache_file_gb(path: &str) -> i32 {
     let trimmed = path.trim();
-    if trimmed.is_empty() {
+    // Runs on the UI thread: never touch a UNC or relative path (an unreachable SMB host would
+    // block the event loop for the network timeout on every poll).
+    if trimmed.is_empty() || openwincache_protocol::extract_drive_letter(trimmed).is_none() {
         return 0;
     }
     std::fs::metadata(trimmed).map(|m| bytes_to_gb_i32(m.len())).unwrap_or(0)
@@ -245,16 +247,10 @@ fn saved_cache_gb_on_volume(cfg: Option<&SetupConfig>, drive_letter: &str) -> i3
     0
 }
 
-fn find_service_exe() -> PathBuf {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join("openwincache-svc.exe");
-            if sibling.exists() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from("openwincache-svc.exe")
+/// The sandbox service next to this UI. No bare-name fallback: a PATH lookup would run whatever
+/// `openwincache-svc.exe` a user-writable PATH entry provides, possibly from an elevated UI.
+fn find_service_exe() -> Option<PathBuf> {
+    sibling_exe("openwincache-svc.exe")
 }
 
 fn sibling_exe(name: &str) -> Option<PathBuf> {
@@ -276,6 +272,11 @@ fn raise_existing_instance() {
 /// Starts the notification-area icon if it isn't running (it is single-instance itself).
 fn ensure_tray_running() {
     if instance::instance_exists(instance::TRAY_MUTEX) {
+        return;
+    }
+    // The tray belongs to the user's normal session; an elevated UI must not start it (it would
+    // run elevated, and from wherever this UI was launched).
+    if elevation::is_elevated() {
         return;
     }
     if let Some(tray) = sibling_exe("openwincache-tray.exe") {
@@ -963,10 +964,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let last_cfg = last_setup_cfg.clone();
         app.on_apply_setup(move || {
             if let Some(a) = w.upgrade() {
+                // -1 means "nothing selected": never let it fall through to Disk 0 / Partition 1.
+                if a.get_selected_hdd_disk() < 0 {
+                    a.set_wizard_error(t("Select the hard drive to accelerate first.").into());
+                    return;
+                }
+                if a.get_cache_method() == 1 && (a.get_selected_part_disk() < 0 || a.get_selected_part_num() < 1) {
+                    a.set_wizard_error(t("Select the cache partition first.").into());
+                    return;
+                }
                 let backend = if a.get_cache_method() == 1 {
                     CacheBackendKind::DedicatedPartition {
-                        disk_number: a.get_selected_part_disk().max(0) as u32,
-                        partition_number: a.get_selected_part_num().max(1) as u32,
+                        disk_number: a.get_selected_part_disk() as u32,
+                        partition_number: a.get_selected_part_num() as u32,
                     }
                 } else {
                     CacheBackendKind::CacheFile {
@@ -979,7 +989,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Custom" => WorkloadProfile::Custom,
                     _ => WorkloadProfile::Balanced,
                 };
-                let target_hdd_disk = a.get_selected_hdd_disk().max(0) as u32;
+                let target_hdd_disk = a.get_selected_hdd_disk() as u32;
                 let selected_disk = disks
                     .lock()
                     .iter()
@@ -1260,12 +1270,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // Dispatch CancelPrewarm on a dedicated one-shot thread so it never waits
             // behind any other IPC command.
+            // One request in flight at a time: repeated clicks must not pile up threads.
+            static CANCEL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+            if CANCEL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+                return;
+            }
             let pipe_now = pipe_cancel.lock().clone();
             let nudge = tel_nudge.clone();
-            let _ = std::thread::Builder::new().name("owc-prewarm-cancel".into()).spawn(move || {
+            let spawned = std::thread::Builder::new().name("owc-prewarm-cancel".into()).spawn(move || {
                 let _ = pipe::request(&pipe_now, &IpcRequest::CancelPrewarm, Duration::from_secs(5));
+                CANCEL_IN_FLIGHT.store(false, Ordering::SeqCst);
                 nudge.notify();
             });
+            if spawned.is_err() {
+                CANCEL_IN_FLIGHT.store(false, Ordering::SeqCst);
+            }
         });
     }
     {
@@ -1741,7 +1760,10 @@ fn launch_sandbox_child(
         return Ok(t("Connected to the running virtual sandbox.").into());
     }
 
-    let svc = find_service_exe();
+    let svc = find_service_exe().ok_or_else(|| {
+        eprintln!("[openwincache-ui] openwincache-svc.exe not found next to the UI");
+        errors::friendly_sandbox_launch_error(false)
+    })?;
     let child = Command::new(&svc)
         .args([
             "--sandbox",
@@ -2910,7 +2932,11 @@ fn run_update_check(
         });
     }
 
-    let result = updater::check_for_updates(&mut state_snapshot, &current);
+    // A panic while parsing a release response must not leave `checking` set forever.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        updater::check_for_updates(&mut state_snapshot, &current)
+    }))
+    .unwrap_or_else(|_| Err(t("The update check failed unexpectedly.").to_string()));
 
     let (ok_update, saved_state, downloaded, skip_ui_update) = {
         let mut g = rt.lock();
@@ -3001,7 +3027,8 @@ fn spawn_launch_installer(
     }
 
     let rt_done = rt.clone();
-    let _ = std::thread::Builder::new().name("owc-launch-setup".into()).spawn(move || {
+    let weak_err = weak.clone();
+    let spawned = std::thread::Builder::new().name("owc-launch-setup".into()).spawn(move || {
         let res = updater::http::launch_installer(&exe_path, &expected_sha256);
         if !matches!(res, Ok(updater::http::LaunchOutcome::Launched)) {
             rt_done.lock().launching = false;
@@ -3028,6 +3055,13 @@ fn spawn_launch_installer(
             }
         });
     });
+    if let Err(e) = spawned {
+        rt.lock().launching = false;
+        if let Some(a) = weak_err.upgrade() {
+            a.set_update_phase("ready".into());
+            set_status(&a, "critical", e.to_string());
+        }
+    }
 }
 
 fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWindow>) {
@@ -3051,9 +3085,12 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
         a.set_update_error("".into());
     }
 
-    let _ = std::thread::Builder::new().name("owc-update-dl".into()).spawn(move || {
+    let rt_spawn = rt.clone();
+    let weak_spawn = weak.clone();
+    let spawned = std::thread::Builder::new().name("owc-update-dl".into()).spawn(move || {
         let mut last_ui_tick = Instant::now() - Duration::from_secs(1);
-        let res = updater::download_and_verify_update(&update, &cancel_flag, |stage| match stage {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        updater::download_and_verify_update(&update, &cancel_flag, |stage| match stage {
             updater::DownloadStage::Downloading { downloaded, total } => {
                 if last_ui_tick.elapsed() < Duration::from_millis(80) && downloaded < total {
                     return;
@@ -3096,7 +3133,9 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
                     }
                 });
             }
-        });
+        })
+        }))
+        .unwrap_or_else(|_| Err(t("The update download failed unexpectedly.").to_string()));
 
         let cancelled = cancel_flag.load(Ordering::Relaxed);
         {
@@ -3133,6 +3172,15 @@ fn spawn_update_download(rt: Arc<Mutex<UpdaterRuntime>>, weak: slint::Weak<AppWi
             }
         });
     });
+    if let Err(e) = spawned {
+        rt_spawn.lock().downloading = false;
+        if let Some(a) = weak_spawn.upgrade() {
+            a.set_update_phase("available".into());
+            a.set_download_progress(0.0);
+            a.set_download_detail("".into());
+            set_status(&a, "critical", e.to_string());
+        }
+    }
 }
 
 fn wire_updater_callbacks(

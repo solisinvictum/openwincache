@@ -20,7 +20,13 @@ fn find_windows_kit_rc() -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    versions.sort();
+    // Numeric order: "10.0.22621.0" is newer than "10.0.9.0" although it sorts lower as text.
+    versions.sort_by_key(|dir| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.split('.').map(|c| c.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
     for dir in versions.into_iter().rev() {
         let rc = dir.join("x64").join("rc.exe");
         if rc.is_file() {

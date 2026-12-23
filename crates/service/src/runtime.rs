@@ -144,6 +144,8 @@ pub struct ServiceRuntime {
     /// `IpcRequest::PrepareForUpgrade` right before an in-place upgrade stops the service).
     upgrade_keep_offline_until: Mutex<Option<Instant>>,
     boot_retry: Mutex<Option<BootRetry>>,
+    /// Bumped under `op_lock` by every user operation; a boot retry started before one gives up.
+    user_ops: std::sync::atomic::AtomicU64,
     /// `(disk_number, external_state_token)` observed by a start attempt that took the HDD offline
     /// and then failed, leaving it offline. The next attempt must reuse this token instead of
     /// assuming the disk stayed offline since the last clean shutdown (`TOKEN_OFFLINE_REBOOT`),
@@ -172,6 +174,7 @@ impl ServiceRuntime {
             }),
             upgrade_keep_offline_until: Mutex::new(None),
             boot_retry: Mutex::new(None),
+            user_ops: std::sync::atomic::AtomicU64::new(0),
             kept_offline_token: Mutex::new(None),
         })
     }
@@ -317,7 +320,11 @@ impl ServiceRuntime {
     /// lock. User-initiated operations always win over background boot retries.
     fn lock_user_op(&self) -> MutexGuard<'_, ()> {
         self.cancel_boot_retry();
-        self.op_lock.lock()
+        let guard = self.op_lock.lock();
+        // A boot retry installed after the cancel above (start_saved_config still held op_lock)
+        // sees the new generation and never touches the configuration this operation sets up.
+        self.user_ops.fetch_add(1, Ordering::SeqCst);
+        guard
     }
 
     fn cancel_boot_retry(&self) {
@@ -342,15 +349,15 @@ impl ServiceRuntime {
     /// across the reboot can still reload. If every attempt fails, the HDD is brought back Online
     /// when that is safe and `last_error` explains why caching is paused.
     pub fn start_saved_config(self: &Arc<Self>, cfg: SetupConfig, retry_delays: &[Duration]) {
-        let first_err = {
-            let _op = self.op_lock.lock();
-            match self.try_start_saved_locked(cfg.clone()) {
-                Ok(()) => return,
-                Err(e) => e,
-            }
+        // op_lock is held until the retry worker is registered, so no user operation can slip in
+        // between the first attempt and the decision to give up or retry.
+        let _op = self.op_lock.lock();
+        let generation = self.user_ops.load(Ordering::SeqCst);
+        let first_err = match self.try_start_saved_locked(cfg.clone()) {
+            Ok(()) => return,
+            Err(e) => e,
         };
         if retry_delays.is_empty() || !is_retryable_boot_error(&first_err) {
-            let _op = self.op_lock.lock();
             self.give_up_saved_start_locked(&cfg);
             return;
         }
@@ -367,19 +374,31 @@ impl ServiceRuntime {
         let worker_cfg = cfg.clone();
         match std::thread::Builder::new()
             .name("owc-boot-retry".into())
-            .spawn(move || rt.run_boot_retry(&worker_cfg, &delays, &worker_cancel))
+            .spawn(move || rt.run_boot_retry(&worker_cfg, &delays, &worker_cancel, generation))
         {
             Ok(handle) => *self.boot_retry.lock() = Some(BootRetry { cancel, handle }),
             Err(e) => {
                 tracing::error!(error = %e, "failed to spawn boot retry worker");
-                let _op = self.op_lock.lock();
                 self.give_up_saved_start_locked(&cfg);
             }
         }
     }
 
-    fn run_boot_retry(&self, cfg: &SetupConfig, delays: &[Duration], cancel: &(Mutex<bool>, Condvar)) {
-        let cancelled = || *cancel.0.lock();
+    fn run_boot_retry(
+        &self,
+        cfg: &SetupConfig,
+        delays: &[Duration],
+        cancel: &(Mutex<bool>, Condvar),
+        generation: u64,
+    ) {
+        // A user operation that raced the registration of this worker owns the state now.
+        let superseded = || {
+            let gone = *cancel.0.lock() || self.user_ops.load(Ordering::SeqCst) != generation;
+            if gone {
+                self.state.lock().starting = false;
+            }
+            gone
+        };
         for (attempt, delay) in delays.iter().enumerate() {
             {
                 let mut c = cancel.0.lock();
@@ -391,7 +410,7 @@ impl ServiceRuntime {
                 }
             }
             let _op = self.op_lock.lock();
-            if cancelled() {
+            if superseded() {
                 return;
             }
             match self.try_start_saved_locked(cfg.clone()) {
@@ -410,7 +429,7 @@ impl ServiceRuntime {
             }
         }
         let _op = self.op_lock.lock();
-        if !cancelled() {
+        if !superseded() {
             self.give_up_saved_start_locked(cfg);
         }
     }
@@ -547,6 +566,9 @@ impl ServiceRuntime {
             CacheBackendKind::CacheFile { path } => {
                 if path.trim().is_empty() {
                     bail!("cache file path cannot be empty");
+                }
+                if self.mode == ServiceMode::Production && !is_local_absolute_drive_path(path) {
+                    bail!("cache file path must be an absolute path on a local drive letter (e.g. D:\\cache.owc)");
                 }
                 if self.mode == ServiceMode::Production && cfg.cache_size_gb < 1 {
                     bail!("cache size must be at least 1 GB");
@@ -1040,7 +1062,7 @@ impl ServiceRuntime {
         }
 
         if let Some(ref cf) = cache_file_to_delete {
-            match std::fs::remove_file(cf) {
+            match is_deletable_cache_file(cf).and_then(|()| std::fs::remove_file(cf)) {
                 Ok(()) => tracing::info!(path = %cf.display(), "deleted cache file after clean flush"),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => tracing::warn!(path = %cf.display(), error = %e, "could not delete cache file"),
@@ -1071,7 +1093,7 @@ impl ServiceRuntime {
         if matches!(cfg.cache_backend, CacheBackendKind::DedicatedPartition { .. }) {
             bail!("dedicated partition cache size is fixed to the partition size");
         }
-        let new_gb = (new_size_bytes / GB).max(1) as u32;
+        let new_gb = (new_size_bytes / GB).clamp(1, u32::MAX as u64) as u32;
         if is_running && cfg.cache_size_gb == new_gb {
             return Ok(format!(
                 "OpenWinCache active on iSCSI {}",
@@ -1155,6 +1177,45 @@ impl ServiceRuntime {
     }
 }
 
+/// Accepts only `X:\...` (optionally `\\?\X:\...`): no UNC share (a LocalSystem SMB connection
+/// leaks the machine account's NTLM response), no drive-relative or relative path (resolved
+/// against the service's working directory), no device namespace, no `..` and no alternate data
+/// stream.
+fn is_local_absolute_drive_path(path: &str) -> bool {
+    let p = path.trim();
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let b = p.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
+        return false;
+    }
+    let rest = &p[3..];
+    !rest.contains(':')
+        && !rest.split(['\\', '/']).any(|c| c == ".." || c == ".")
+        && !rest.ends_with(['\\', '/'])
+}
+
+/// The service deletes only a regular file that still carries a cache header, never whatever a
+/// (possibly edited) config happens to name.
+fn is_deletable_cache_file(path: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    let reject = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("not deleting cache file: {m}"));
+    if !meta.file_type().is_file() {
+        return Err(reject("not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    let mut header = vec![0u8; 2 * openwincache_engine::superblock::SB_SIZE];
+    std::fs::File::open(path)?
+        .read_exact(&mut header)
+        .map_err(|_| reject("too small for a cache file"))?;
+    if !openwincache_engine::superblock::header_is_owc_or_blank(&header) {
+        return Err(reject("it is not an OpenWinCache cache file"));
+    }
+    Ok(())
+}
+
 /// Returns `true` unless the cache store for `cfg` is known to hold no write-back data that is
 /// missing from the HDD. An unreachable store counts as "may hold data" in write-back mode.
 fn cache_may_hold_unflushed_writes(cfg: &SetupConfig) -> bool {
@@ -1170,7 +1231,9 @@ fn cache_may_hold_unflushed_writes(cfg: &SetupConfig) -> bool {
                         Err(_) => return unknown,
                     }
                 }
-                Ok(_) => return false,
+                // An empty file never held data; a truncated one cannot be inspected.
+                Ok(meta) if meta.len() == 0 => return false,
+                Ok(_) => return unknown,
                 // Missing file on a mounted volume: there is no cache data at all. If the volume
                 // itself is missing, the file may still exist once it comes back.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1747,6 +1810,26 @@ mod tests {
         assert!(st.last_error.is_some());
         assert!(rt.boot_retry.lock().is_none());
         rt.shutdown();
+    }
+
+    #[test]
+    fn cache_file_paths_must_be_local_absolute() {
+        for ok in [r"D:\cache.owc", r"d:/OWC/cache.owc", r"\\?\E:\x\cache.owc"] {
+            assert!(is_local_absolute_drive_path(ok), "{ok}");
+        }
+        for bad in [
+            r"\\10.0.0.1\share\cache.owc",
+            r"\\?\UNC\host\share\cache.owc",
+            r"\\.\PhysicalDrive0",
+            r"config\SAM",
+            r"C:cache.owc",
+            r"D:\",
+            r"D:\a\..\Windows\x.owc",
+            r"D:\cache.owc:stream",
+            r"D:\dir\",
+        ] {
+            assert!(!is_local_absolute_drive_path(bad), "{bad}");
+        }
     }
 
     #[test]

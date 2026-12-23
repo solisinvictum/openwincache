@@ -34,19 +34,26 @@ pub fn is_enabled() -> bool {
     if rc != ERROR_SUCCESS {
         return false;
     }
-    let mut buf = [0u8; 16];
-    let mut len = buf.len() as u32;
-    let rc = unsafe {
+    // Size first: Task Manager's StartupApproved value is usually 12 bytes, but a longer one must
+    // not fail with ERROR_MORE_DATA and be misread as "enabled".
+    let approved = |buf: Option<&mut Vec<u8>>, len: &mut u32| unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             APPROVED_KEY,
             VALUE_NAME,
             RRF_RT_REG_BINARY,
             None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut len),
+            buf.map(|b| b.as_mut_ptr().cast()),
+            Some(len),
         )
     };
+    let mut len = 0u32;
+    if approved(None, &mut len) != ERROR_SUCCESS || len == 0 || len > 4096 {
+        // No StartupApproved entry: Windows runs the Run value.
+        return true;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let rc = approved(Some(&mut buf), &mut len);
     // 0x02/0x06 = enabled, 0x03/0x07 = disabled by the user in Task Manager.
     !(rc == ERROR_SUCCESS && len > 0 && buf[0] & 1 == 1)
 }

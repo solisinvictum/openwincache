@@ -101,8 +101,20 @@ pub fn relaunch_as_admin(owner_hwnd: isize) -> ElevateOutcome {
         Ok(p) => p,
         Err(e) => return ElevateOutcome::Failed(format!("Could not locate executable: {e}")),
     };
+    // With the service installed, only the copy in its (admin-only) directory may be elevated: a
+    // UI started from a user-writable folder could be swapped under its own running image.
+    if let Some(dir) = openwincache_protocol::svcctl::installed_service_dir() {
+        if !exe.parent().is_some_and(|p| openwincache_protocol::svcctl::same_dir(p, &dir)) {
+            return ElevateOutcome::Failed(format!(
+                "Refusing to elevate {}: only the installed copy in {} can be run as administrator",
+                exe.display(),
+                dir.display()
+            ));
+        }
+    }
 
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os: std::env::args() panics on a command line that is not valid UTF-16.
+    let raw_args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let params = build_relaunch_params(&raw_args);
 
     let verb_w: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();

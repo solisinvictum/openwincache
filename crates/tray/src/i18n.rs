@@ -53,9 +53,37 @@ pub fn t(english: &'static str) -> &'static str {
 
 /// Translate a template containing `{name}` placeholders and fill them in.
 pub fn tf(english: &'static str, args: &[(&str, &str)]) -> String {
-    let mut out = t(english).to_string();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), value);
+    // Single pass over the template: a substituted value containing `{other}` is never rewritten.
+    let template = t(english);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}').map(|close| (&after[..close], close)) {
+            Some((name, close)) if args.iter().any(|(n, _)| *n == name) => {
+                let value = args.iter().find(|(n, _)| *n == name).map(|(_, v)| *v).unwrap_or_default();
+                out.push_str(value);
+                rest = &after[close + 1..];
+            }
+            _ => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tf;
+
+    #[test]
+    fn tf_substitutes_in_one_pass() {
+        assert_eq!(tf("{a} {b}", &[("a", "{b}"), ("b", "X")]), "{b} X");
+        assert_eq!(tf("x {unknown} {a}", &[("a", "1")]), "x {unknown} 1");
+        assert_eq!(tf("{", &[]), "{");
+    }
 }

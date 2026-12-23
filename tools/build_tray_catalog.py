@@ -18,6 +18,9 @@ T = {
     "{mode} · {rate}% hits · {pending} pending": "{mode} · {rate}% de acertos · {pending} pendentes",
     "{mode} · {rate}% hits": "{mode} · {rate}% de acertos",
     "OpenWinCache service is not installed": "O serviço do OpenWinCache não está instalado",
+    "The OpenWinCache helper {path} is missing. Please reinstall OpenWinCache.":
+        "O auxiliar do OpenWinCache {path} não foi encontrado. Reinstale o OpenWinCache.",
+    "The action failed unexpectedly.": "A ação falhou inesperadamente.",
     "Reinstall OpenWinCache to enable caching": "Reinstale o OpenWinCache para ativar o cache",
     "OpenWinCache is not running": "O OpenWinCache não está em execução",
     "Open OpenWinCache to start caching": "Abra o OpenWinCache para iniciar o cache",
