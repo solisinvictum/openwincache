@@ -52,15 +52,6 @@ impl Default for SandboxDefaults {
     }
 }
 
-/// Random CHAP secret for one service start: 14 printable bytes (the MS initiator requires
-/// 12..16 bytes for the CHAP password).
-fn chap_secret() -> Vec<u8> {
-    use rand::Rng;
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut rng = rand::thread_rng();
-    (0..14).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())]).collect()
-}
-
 struct RunningInstance {
     engine: Arc<CacheEngine>,
     target: IscsiTargetServer,
@@ -912,7 +903,9 @@ impl ServiceRuntime {
                 msiscsi::cleanup_stale_target(DEFAULT_TARGET_IQN);
             }
 
-            let chap = ChapConfig { username: "owc".to_string(), secret: chap_secret() };
+            // A reconnecting Windows session logs in with the secret of the previous start.
+            let secret = crate::chap_secret::for_start(&crate::chap_secret::default_path(), old_session.is_some());
+            let chap = ChapConfig { username: "owc".to_string(), secret };
             let chap_creds = msiscsi::ChapCreds { username: chap.username.clone(), password: chap.secret.clone() };
             let target = IscsiTargetServer::start_with_chap(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -926,7 +919,8 @@ impl ServiceRuntime {
                 let t0 = Instant::now();
                 let outcome = msiscsi::wait_for_reconnect(
                     || engine.iscsi_sessions.load(Ordering::Relaxed) > 0,
-                    || !api.find_sessions_for_target(DEFAULT_TARGET_IQN).is_empty(),
+                    // A failed query does not mean the session is gone: keep waiting.
+                    || api.find_sessions_for_target(DEFAULT_TARGET_IQN).map_or(true, |s| !s.is_empty()),
                     || {
                         if self.is_scm_service {
                             scm::bump_start_pending();

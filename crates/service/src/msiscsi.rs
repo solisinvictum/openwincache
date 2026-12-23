@@ -655,7 +655,7 @@ pub fn cleanup_stale_target(target_iqn: &str) {
 /// The session Windows still holds for `target_iqn`, if there is exactly one.
 pub fn existing_session(target_iqn: &str) -> Option<(MsIscsiApi, IscsiUniqueSessionId)> {
     let api = MsIscsiApi::load().ok()?;
-    match api.find_sessions_for_target(target_iqn)[..] {
+    match api.find_sessions_for_target(target_iqn).ok()?[..] {
         [sid] => Some((api, sid)),
         _ => None,
     }
