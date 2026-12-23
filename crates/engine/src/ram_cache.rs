@@ -599,6 +599,10 @@ impl RamCache {
         }
         let nshards = (total_slots / TARGET_SLOTS_PER_SHARD).clamp(1, MAX_SHARDS);
         let per = total_slots / nshards;
+        // Slot indices are u32.
+        if per > u32::MAX as usize {
+            return None;
+        }
         let shard_bytes = per.checked_mul(block_size)?;
         let mut shards = Vec::with_capacity(nshards);
         for _ in 0..nshards {
@@ -612,7 +616,7 @@ impl RamCache {
             gates: (0..GATE_COUNT).map(|_| Mutex::new(())).collect(),
             epoch: AtomicU64::new(0),
             bulk: Mutex::new(()),
-            capacity_bytes: (per * nshards * block_size) as u64,
+            capacity_bytes: per as u64 * nshards as u64 * block_size as u64,
             locked: AtomicBool::new(locked),
             stats: RamCacheStats::default(),
             dirty_total: AtomicUsize::new(0),
@@ -688,7 +692,10 @@ impl RamCache {
     /// Copies `buf.len()` bytes at block-relative offset `off` of `block` into `buf` if every
     /// touched sector is valid. Returns whether it was a hit.
     pub fn try_read(&self, block: u64, off: usize, buf: &mut [u8]) -> bool {
-        debug_assert!(off + buf.len() <= self.block_size && !buf.is_empty());
+        // Checked in release too: an out-of-block range is a miss, never an out-of-bounds slice.
+        if buf.is_empty() || off > self.block_size || buf.len() > self.block_size - off {
+            return false;
+        }
         let (touched, _) = sector_masks(off, buf.len());
         let sh = self.shard(block).read();
         let Some(&s) = sh.map.get(&block) else {
@@ -734,7 +741,9 @@ impl RamCache {
         if data.is_empty() {
             return false;
         }
-        debug_assert!(off + data.len() <= self.block_size);
+        if off > self.block_size || data.len() > self.block_size - off {
+            return false;
+        }
         let (_, full) = sector_masks(off, data.len());
         if full == 0 {
             return false;
@@ -785,7 +794,12 @@ impl RamCache {
     /// `bump()`, then stores whole sectors of `data` (block-relative `off`), merges partial
     /// sectors into valid ones and leaves other partial sectors invalid.
     pub fn write_begin(&self, block: u64, off: usize, data: &[u8], bump: impl FnOnce()) -> WriteToken {
-        debug_assert!(off + data.len() <= self.block_size && !data.is_empty());
+        // Hard check also in release (like write_deferred): a bad range is a caller bug.
+        assert!(
+            !data.is_empty() && off <= self.block_size && data.len() <= self.block_size - off,
+            "write_begin: bad range off={off} len={}",
+            data.len()
+        );
         let (touched, full) = sector_masks(off, data.len());
         let mut sh = self.shard(block).write();
         bump();
@@ -1024,21 +1038,26 @@ impl RamCache {
                 None => return false,
             },
         };
+        // Publish the dirty count before the version bump: a reader that samples the new version
+        // then also sees dirty_total > 0 and takes the shard lock in dirty_overlay.
+        let newly_dirty = sh.slots[s as usize].dirty == 0;
+        if newly_dirty {
+            self.dirty_total.fetch_add(1, Ordering::SeqCst);
+        }
         bump();
         sh.slots[s as usize].last_use.store(self.now_secs(), Ordering::Relaxed);
         sh.slot_bytes_mut(s)[off..off + data.len()].copy_from_slice(data);
-        if sh.mark_dirty(s, full, self.now_ms()) {
-            self.dirty_total.fetch_add(1, Ordering::SeqCst);
-        }
+        let added = sh.mark_dirty(s, full, self.now_ms());
+        debug_assert_eq!(added, newly_dirty);
         self.stats.deferred_writes.fetch_add(1, Ordering::Relaxed);
         self.stats.deferred_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         true
     }
 
     /// Copy of the dirty sectors of `block` (`mask`, whole-block image) for readers that go to the
-    /// lower tiers (invariant 8). The `dirty_total == 0` fast path is not a fence: call it after
-    /// sampling the block version and before the lower read (a concurrent deferred write is then
-    /// either seen here or rejects the fill via the version check).
+    /// lower tiers (invariant 8). Call it after sampling the block version and before the lower
+    /// read: `write_deferred` raises `dirty_total` before bumping the version, so a reader that
+    /// sampled the new version cannot take the `dirty_total == 0` fast path.
     pub fn dirty_overlay(&self, block: u64) -> Option<(u16, Vec<u8>)> {
         if self.dirty_total.load(Ordering::SeqCst) == 0 {
             return None;
@@ -1106,22 +1125,21 @@ impl RamCache {
         true
     }
 
-    /// Drops every clean entry and fences in-flight fills.
+    /// Drops every clean entry and fences in-flight fills. Dirty sectors are the only copy of
+    /// acknowledged data: a shard that still holds some (callers drain first, so this is a bug
+    /// path) keeps them and only loses its clean sectors.
     pub fn clear(&self) {
         let _bulk = self.bulk.lock();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         for shard in self.shards.iter() {
             let mut sh = shard.write();
-            debug_assert!(sh.dirty_slots.is_empty(), "clear() with dirty data");
-            let dropped = sh.dirty_slots.len();
-            if dropped > 0 {
-                eprintln!("openwincache: ram cache clear() dropped {dropped} dirty blocks");
-                self.dirty_total.fetch_sub(dropped, Ordering::SeqCst);
+            if sh.dirty_slots.is_empty() {
+                sh.clear();
+                continue;
             }
-            sh.clear();
-            if dropped > 0 {
-                let _g = self.space.0.lock();
-                self.space.1.notify_all();
+            eprintln!("openwincache: ram cache clear() with {} dirty blocks: keeping them", sh.dirty_slots.len());
+            for sl in sh.slots.iter_mut() {
+                sl.valid &= sl.dirty;
             }
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -1571,6 +1589,34 @@ mod tests {
         assert_eq!(mask, 0b0110);
         assert_eq!(&img[4096..12288], &d[4096..12288]);
         assert_eq!(c.dirty_blocks().iter().map(|x| x.0).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn clear_keeps_dirty_sectors() {
+        let c = defer_cache(8, 50);
+        let d = pat(1, 5);
+        assert!(c.write_deferred(1, 0, &d[..4096], || {}));
+        assert!(c.fill(1, 4096, &d[4096..8192], c.epoch(), || true));
+        assert!(c.fill(2, 0, &d[..4096], c.epoch(), || true));
+        c.clear();
+        assert_eq!(c.dirty_total(), 1);
+        let mut b = vec![0u8; 4096];
+        assert!(c.try_read(1, 0, &mut b));
+        assert_eq!(&b[..], &d[..4096]);
+        assert!(!c.try_read(1, 4096, &mut b), "clean sector of a dirty slot is dropped");
+        assert!(c.flush_snapshot(1).is_some());
+    }
+
+    #[test]
+    fn out_of_block_ranges_are_rejected() {
+        let c = small_cache(4);
+        let d = pat(0, 1);
+        assert!(c.fill(0, 0, &d[..4096], c.epoch(), || true));
+        let mut b = [0u8; 2];
+        assert!(!c.try_read(0, BS - 1, &mut b));
+        assert!(!c.try_read(0, BS + 1, &mut b));
+        assert!(!c.fill(0, BS, &d[..4096], c.epoch(), || true));
+        assert!(!c.fill(0, usize::MAX, &d[..4096], c.epoch(), || true));
     }
 
     #[test]
