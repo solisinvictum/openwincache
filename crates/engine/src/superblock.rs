@@ -144,7 +144,8 @@ pub struct Superblock {
     pub drain_seek_us: u64,
     /// Calibrated sequential HDD write bandwidth of the drain model in B/s (0 = not calibrated).
     pub drain_seq_bps: u64,
-    /// Learned per-run HDD cost per seek-distance class in µs (0 = not learned), offset 216..296.
+    /// Learned per-run HDD cost per seek-distance class in µs (0 = not learned). Stored as u32 at
+    /// offset 216..256, in front of the region map.
     pub drain_gap_costs: [u64; crate::flusher::DRAIN_GAP_BUCKETS],
 }
 
@@ -153,7 +154,7 @@ pub struct Superblock {
 /// The table has no own length: changing `DRAIN_GAP_BUCKETS` or the class boundaries
 /// (`flusher::gap_bucket`) needs a new superblock version or a new offset.
 const DRAIN_GAP_COSTS_OFFSET: usize = 216;
-const _: () = assert!(DRAIN_GAP_COSTS_OFFSET + 8 * crate::flusher::DRAIN_GAP_BUCKETS <= SB_SIZE - 4);
+const _: () = assert!(DRAIN_GAP_COSTS_OFFSET + 4 * crate::flusher::DRAIN_GAP_BUCKETS <= REGION_HDR_OFF);
 
 fn align_up(v: u64, a: u64) -> u64 {
     v.div_ceil(a) * a
@@ -278,8 +279,8 @@ impl Superblock {
             b[o..o + 8].copy_from_slice(&f.to_le_bytes());
         }
         for (i, c) in self.drain_gap_costs.iter().enumerate() {
-            let o = DRAIN_GAP_COSTS_OFFSET + i * 8;
-            b[o..o + 8].copy_from_slice(&c.to_le_bytes());
+            let o = DRAIN_GAP_COSTS_OFFSET + i * 4;
+            b[o..o + 4].copy_from_slice(&(*c).min(u32::MAX as u64).to_le_bytes()[..4]);
         }
         if let Some(map) = &self.region_map {
             map.encode_into(&mut b);
@@ -332,7 +333,10 @@ impl Superblock {
             region_map: if is_v2 { RegionMap::decode(b) } else { None },
             drain_seek_us: if is_v2 { u64_at(200) } else { 0 },
             drain_seq_bps: if is_v2 { u64_at(208) } else { 0 },
-            drain_gap_costs: std::array::from_fn(|i| if is_v2 { u64_at(DRAIN_GAP_COSTS_OFFSET + i * 8) } else { 0 }),
+            drain_gap_costs: std::array::from_fn(|i| {
+                let o = DRAIN_GAP_COSTS_OFFSET + i * 4;
+                if is_v2 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64 } else { 0 }
+            }),
         };
         Some(sb)
     }
@@ -434,9 +438,23 @@ mod tests {
         sb.drain_gap_costs = [0, 0, 800, 0, 1_500, 3_400, 0, 0, 0, 12_000];
         let enc = sb.encode();
         // The per-class costs sit right after the bandwidth, inside the CRC-covered area.
-        assert_eq!(u64::from_le_bytes(enc[216 + 2 * 8..216 + 3 * 8].try_into().unwrap()), 800);
+        assert_eq!(u32::from_le_bytes(enc[216 + 2 * 4..216 + 3 * 4].try_into().unwrap()), 800);
         let dec = Superblock::decode(&enc).expect("v2 decode");
         assert_eq!(dec, sb);
+    }
+
+    #[test]
+    fn drain_gap_costs_and_region_map_do_not_overlap() {
+        let mut sb = Superblock::layout(16 << 20, 65536, 12, 4096).unwrap();
+        sb.drain_gap_costs = [u64::MAX / 2; crate::flusher::DRAIN_GAP_BUCKETS];
+        let mut map = crate::regions::RegionTracker::empty_map(1 << 40, 7);
+        for w in map.bits.iter_mut() {
+            *w = u64::MAX;
+        }
+        sb.region_map = Some(map.clone());
+        let dec = Superblock::decode(&sb.encode()).expect("v2 decode");
+        assert_eq!(dec.region_map, Some(map));
+        assert_eq!(dec.drain_gap_costs, [u32::MAX as u64; crate::flusher::DRAIN_GAP_BUCKETS]);
     }
 
     #[test]
