@@ -25,6 +25,20 @@ static CHECKPOINT: AtomicU32 = AtomicU32::new(1);
 static OS_SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 /// Set once `SERVICE_RUNNING` was reported; later start-pending bumps must not regress the status.
 static RUNNING_REPORTED: AtomicBool = AtomicBool::new(false);
+/// Last state handed to `SetServiceStatus`. Held across the call so concurrent reporters (start
+/// bumps, the stop heartbeat, service_main) are serialized and the state never moves backwards.
+static LAST_STATE: Mutex<u32> = Mutex::new(0);
+
+/// Order of the lifecycle states; a report with a lower rank than the last one is dropped.
+fn state_rank(state: u32) -> u8 {
+    match state {
+        s if s == SERVICE_START_PENDING.0 => 1,
+        s if s == SERVICE_RUNNING.0 => 2,
+        s if s == SERVICE_STOP_PENDING.0 => 3,
+        s if s == SERVICE_STOPPED.0 => 4,
+        _ => 0,
+    }
+}
 
 /// Returns `true` if the SCM stop was triggered by `SERVICE_CONTROL_PRESHUTDOWN` (OS reboot/shutdown)
 /// rather than a manual `SERVICE_CONTROL_STOP`.
@@ -48,6 +62,13 @@ fn set_status(handle: isize, state: u32, accept: u32, exit_code: u32, checkpoint
     if handle == 0 {
         return;
     }
+    let mut last = LAST_STATE.lock();
+    if state_rank(state) < state_rank(*last) || *last == SERVICE_STOPPED.0 {
+        // e.g. a START_PENDING bump racing notify_running, or a late stop heartbeat after
+        // SERVICE_STOPPED: reporting it would hide STOP/PRESHUTDOWN from the SCM.
+        return;
+    }
+    *last = state;
     let st = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE(state),

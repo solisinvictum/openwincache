@@ -34,7 +34,8 @@ fn normalize_drive_hint(raw: &str) -> String {
 /// a not-yet-created directory, or a drive letter like `"E:"`).
 pub fn resolve_initial_dir(hint: Option<&str>) -> Option<PathBuf> {
     let raw = hint?.trim();
-    if raw.is_empty() {
+    // UNC/device hints: probing them blocks on SMB for the network timeout.
+    if raw.is_empty() || raw.starts_with(['\\', '/']) {
         return None;
     }
     let normalized = normalize_drive_hint(raw);
@@ -50,6 +51,10 @@ pub fn resolve_initial_dir(hint: Option<&str>) -> Option<PathBuf> {
 /// Builds a cache file path inside `folder`, preserving a custom filename (with an extension,
 /// such as `custom.owc`) from `existing_path` when present, or defaulting to `cache.owc`.
 pub fn cache_file_path_in_folder(folder: &str, existing_path: &str) -> String {
+    if folder.trim().is_empty() {
+        // Never produce a bare relative `cache.owc`; the empty path is rejected by validation.
+        return String::new();
+    }
     let filename = existing_cache_filename(existing_path).unwrap_or(DEFAULT_CACHE_FILENAME);
     let norm_folder = normalize_drive_hint(folder);
     let trimmed = norm_folder.trim_end_matches(['\\', '/']);
@@ -72,7 +77,16 @@ fn existing_cache_filename(existing_path: &str) -> Option<&str> {
     let name = p.file_name()?.to_str()?;
     // Keep the filename only if it looks like a file (has an extension like `.owc`)
     // and is not a drive token.
-    if name.ends_with(':') || p.extension().is_none() {
+    if name.ends_with(':') || p.extension().is_none() || name.ends_with(['.', ' ']) {
+        return None;
+    }
+    // Win32 maps reserved device names to devices whatever the extension (`NUL.owc` is NUL).
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved || name.contains(':') {
         return None;
     }
     Some(name)
@@ -179,6 +193,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn picker_rejects_device_names_and_empty_folders() {
+        assert_eq!(cache_file_path_in_folder(r"D:\New", r"E:\c\NUL.owc"), r"D:\New\cache.owc");
+        assert_eq!(cache_file_path_in_folder(r"D:\New", r"E:\c\com1.bin"), r"D:\New\cache.owc");
+        assert_eq!(cache_file_path_in_folder(r"D:\New", r"E:\c\x.owc."), r"D:\New\cache.owc");
+        assert_eq!(cache_file_path_in_folder(r"D:\New", r"E:\c\console.owc"), r"D:\New\console.owc");
+        assert_eq!(cache_file_path_in_folder("   ", ""), "");
+    }
+
+    #[test]
     fn cache_file_path_appends_default_filename() {
         assert_eq!(
             cache_file_path_in_folder(r"E:\FastCache", ""),
@@ -224,5 +247,6 @@ mod tests {
         assert_eq!(resolved.as_deref(), Some(tmp.as_path()));
         assert!(resolve_initial_dir(None).is_none());
         assert!(resolve_initial_dir(Some("   ")).is_none());
+        assert!(resolve_initial_dir(Some(r"\\10.255.255.1\share\cache.owc")).is_none());
     }
 }

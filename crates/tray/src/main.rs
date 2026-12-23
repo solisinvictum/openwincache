@@ -165,6 +165,21 @@ fn sibling_exe(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// The command-line helper is elevated through UAC, so it is only taken from the directory of the
+/// installed service (admin-only by construction), never from wherever this tray happens to run.
+fn trusted_cli_exe() -> Result<PathBuf, String> {
+    let dir = openwincache_protocol::svcctl::installed_service_dir()
+        .ok_or_else(|| t("OpenWinCache service is not installed").to_string())?;
+    let exe = dir.join("openwincache-cli.exe");
+    if !exe.is_file() {
+        return Err(tf(
+            "The OpenWinCache helper {path} is missing. Please reinstall OpenWinCache.",
+            &[("path", &exe.display().to_string())],
+        ));
+    }
+    Ok(exe)
+}
+
 fn post(msg: u32, wparam: usize) {
     let raw = HWND_RAW.load(Ordering::SeqCst);
     if raw != 0 {
@@ -472,7 +487,7 @@ fn open_ui(hwnd: HWND) {
 /// Runs `openwincache-cli.exe <args>` through UAC and waits for it. Used only when the service's
 /// security descriptor doesn't let this (unelevated) user start/stop it directly.
 fn run_elevated_cli(args: &str, timeout: Duration) -> Result<(), String> {
-    let exe = sibling_exe("openwincache-cli.exe");
+    let exe = trusted_cli_exe()?;
     let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let params = wide(args);
     let verb = wide("runas");
@@ -548,12 +563,18 @@ fn start_service() -> Result<(), String> {
 fn spawn_action(action: usize, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
     BUSY.store(true, Ordering::SeqCst);
     update_icon(false);
-    let _ = std::thread::Builder::new().name("owc-tray-action".into()).spawn(move || {
-        let res = f();
-        *SHARED.action_error.lock().unwrap() = res.err();
+    let spawned = std::thread::Builder::new().name("owc-tray-action".into()).spawn(move || {
+        // A panic in the action must still clear BUSY, or the tray ignores every click.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .unwrap_or_else(|_| Err(t("The action failed unexpectedly.").to_string()));
+        *SHARED.action_error.lock().unwrap_or_else(|e| e.into_inner()) = res.err();
         nudge_poller();
         post(WM_ACTION_DONE, action);
     });
+    if let Err(e) = spawned {
+        *SHARED.action_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+        post(WM_ACTION_DONE, action);
+    }
 }
 
 fn exit_openwincache(hwnd: HWND) {
@@ -811,7 +832,8 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os: std::env::args() panics on a command line that is not valid UTF-16.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match args.first().map(String::as_str) {
         Some("--set-autostart") => {
             let on = !matches!(args.get(1).map(String::as_str), Some("off" | "0" | "false"));

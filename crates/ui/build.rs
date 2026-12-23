@@ -20,6 +20,13 @@ fn main() {
         .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.0".into()));
+    // The version is spliced into the .rc resource script: refuse anything that could break out
+    // of its string literals.
+    assert!(
+        app_version.len() <= 64
+            && app_version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')),
+        "OPENWINCACHE_APP_VERSION must be a plain version string, got {app_version:?}"
+    );
     println!("cargo:rustc-env=OPENWINCACHE_APP_VERSION={app_version}");
 
     embed_release_notes(&app_version);
@@ -65,7 +72,13 @@ fn find_windows_kit_rc() -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    versions.sort();
+    // Numeric order: "10.0.22621.0" is newer than "10.0.9.0" although it sorts lower as text.
+    versions.sort_by_key(|dir| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.split('.').map(|c| c.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
     for dir in versions.into_iter().rev() {
         let rc = dir.join("x64").join("rc.exe");
         if rc.is_file() {

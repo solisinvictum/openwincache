@@ -14,9 +14,9 @@ use windows::Win32::Foundation::{
     ERROR_SERVICE_CANNOT_ACCEPT_CTRL, WIN32_ERROR,
 };
 use windows::Win32::System::Services::{
-    ChangeServiceConfig2W, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
-    SERVICE_CONFIG_PRESHUTDOWN_INFO, SERVICE_CONTROL_STOP, SERVICE_PRESHUTDOWN_INFO,
+    ChangeServiceConfig2W, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatus, StartServiceW, QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_PRESHUTDOWN_INFO, SERVICE_CONTROL_STOP, SERVICE_PRESHUTDOWN_INFO, SERVICE_QUERY_CONFIG,
     SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
 };
 
@@ -190,4 +190,80 @@ pub fn stop_and_wait(name: &str, timeout: Duration) -> io::Result<ServiceState> 
         });
     }
     Ok(st)
+}
+
+/// Directory of the installed OpenWinCache service binary, read from the SCM (HKLM, writable only
+/// by administrators). This is the only directory from which helpers may be launched elevated:
+/// if it were writable by standard users, the LocalSystem service itself would already be
+/// replaceable, so it is the trust anchor of the installation.
+pub fn installed_service_dir() -> Option<std::path::PathBuf> {
+    let svc = open_service(SERVICE_NAME, SERVICE_QUERY_CONFIG).ok()??;
+    let mut needed = 0u32;
+    unsafe {
+        let _ = QueryServiceConfigW(svc.0, None, 0, &mut needed);
+    }
+    if needed == 0 || needed > 64 * 1024 {
+        return None;
+    }
+    // u64 backing keeps the QUERY_SERVICE_CONFIGW header properly aligned.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+    unsafe { QueryServiceConfigW(svc.0, Some(cfg), (buf.len() * 8) as u32, &mut needed) }.ok()?;
+    let image = unsafe { (*cfg).lpBinaryPathName.to_string() }.ok()?;
+    image_path_dir(&image)
+}
+
+/// Extracts the directory of the executable from an SCM `ImagePath` command line
+/// (`"C:\Program Files\X\svc.exe" --flag` or unquoted `C:\X\svc.exe --flag`).
+pub fn image_path_dir(image: &str) -> Option<std::path::PathBuf> {
+    let image = image.trim();
+    let exe = if let Some(rest) = image.strip_prefix('"') {
+        &rest[..rest.find('"')?]
+    } else {
+        let lower = image.to_ascii_lowercase();
+        &image[..lower.find(".exe")? + 4]
+    };
+    let path = std::path::Path::new(exe);
+    if !path.is_absolute() {
+        return None;
+    }
+    path.parent().map(|d| d.to_path_buf())
+}
+
+/// Case-insensitive comparison of two directories after normalising separators and a trailing
+/// backslash (Windows paths, no filesystem access).
+pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\').to_lowercase();
+        s
+    };
+    norm(a) == norm(b)
+}
+
+#[cfg(test)]
+mod install_dir_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn parses_quoted_and_unquoted_image_paths() {
+        assert_eq!(
+            image_path_dir(r#""C:\Program Files\OpenWinCache\openwincache-svc.exe" --service"#).unwrap(),
+            Path::new(r"C:\Program Files\OpenWinCache")
+        );
+        assert_eq!(
+            image_path_dir(r"C:\OWC\openwincache-svc.EXE --service").unwrap(),
+            Path::new(r"C:\OWC")
+        );
+        assert!(image_path_dir("openwincache-svc.exe").is_none());
+        assert!(image_path_dir(r#""C:\unterminated"#).is_none());
+    }
+
+    #[test]
+    fn same_dir_ignores_case_and_trailing_separator() {
+        assert!(same_dir(Path::new(r"C:\Program Files\OpenWinCache\"), Path::new(r"c:\program files\openwincache")));
+        assert!(same_dir(Path::new(r"\\?\C:\OWC"), Path::new(r"C:\OWC")));
+        assert!(!same_dir(Path::new(r"C:\OWC"), Path::new(r"C:\OWC2")));
+    }
 }

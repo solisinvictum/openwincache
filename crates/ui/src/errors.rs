@@ -51,20 +51,22 @@ pub fn cached_drive_letters(disks: &[DiskInfo], cfg: Option<&SetupConfig>) -> Ve
     parse_drives_from_label(&cfg.target_hdd_label)
 }
 
+/// Reads only the trailing `(D:, G:)` group the UI writes, so drive-like text elsewhere in a
+/// disk name (e.g. "Backup of C:") is never taken for a cached drive.
 fn parse_drives_from_label(label: &str) -> Vec<String> {
+    let trimmed = label.trim_end();
+    let Some(inner) = trimmed.strip_suffix(')').and_then(|t| t.rsplit_once('(')).map(|(_, i)| i) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    let bytes = label.as_bytes();
-    for i in 0..bytes.len().saturating_sub(1) {
-        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let next_ok = i + 2 >= bytes.len()
-                || matches!(bytes[i + 2], b' ' | b',' | b')' | b'\\' | b'/');
-            if prev_ok && next_ok {
-                let norm = format!("{}:", (bytes[i] as char).to_ascii_uppercase());
-                if !out.contains(&norm) {
-                    out.push(norm);
-                }
-            }
+    for token in inner.split(',').map(str::trim) {
+        let b = token.as_bytes();
+        if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+            return Vec::new();
+        }
+        let norm = token.to_ascii_uppercase();
+        if !out.contains(&norm) {
+            out.push(norm);
         }
     }
     out
