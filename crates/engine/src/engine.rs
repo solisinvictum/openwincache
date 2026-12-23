@@ -118,9 +118,10 @@ pub fn flush_pending_writes(ssd: Arc<dyn CacheStore>, hdd: &dyn BlockDevice) -> 
 
 fn belongs_to_other_hdd(sb: &Superblock, hdd: &dyn BlockDevice) -> bool {
     let fp = hdd.disk_fingerprint();
-    // A zeroed identity field is only a wildcard in legacy v1 superblocks, which may lack it.
+    // A zeroed identity field is only a wildcard in legacy v1 superblocks, which may lack it. A disk
+    // that reports no fingerprint (0) is not one: its data must not be replayed onto it.
     let legacy = sb.version == SB_VERSION_V1;
-    (fp != 0 && sb.hdd_fingerprint != fp && !(legacy && sb.hdd_fingerprint == 0))
+    (sb.hdd_fingerprint != fp && !(legacy && sb.hdd_fingerprint == 0))
         || (sb.hdd_capacity != hdd.capacity_bytes() && !(legacy && sb.hdd_capacity == 0))
 }
 
