@@ -124,22 +124,37 @@ fn drain_calibration_survives_restart() {
         eprintln!("skipped: deferred writes forced on");
         return;
     }
+    use openwincache_engine::flusher::{restore_gap_costs, DRAIN_SEEK_US_INIT};
+    use openwincache_engine::superblock::SuperblockManager;
     let (t, _shut, _offs, hdd, ssd) = run(1);
-    assert!(t.drain_seek_us < openwincache_engine::flusher::DRAIN_SEEK_US_INIT / 2, "not calibrated: {}", t.drain_seek_us);
+    assert!(t.drain_seek_us < DRAIN_SEEK_US_INIT / 2, "not calibrated: {}", t.drain_seek_us);
+    // `drain_seek_us` is the per-run prediction for the dirty set of the moment, so it is no
+    // stable value to compare across a restart; the learned model is the per-class gap costs and
+    // the bandwidth (this small-run load only calibrates the gap costs), which must come back
+    // from the superblock.
+    let learned = |ssd: &Arc<VirtualCacheStore>| {
+        let sb = SuperblockManager::new(ssd.clone()).load().unwrap().expect("superblock");
+        (restore_gap_costs(&sb.drain_gap_costs), sb.drain_seq_bps)
+    };
+    let (gaps, bps) = learned(&ssd);
+    assert!(gaps.iter().any(|&c| c > 0), "no gap cost learned: {gaps:?}");
     let eng = CacheEngine::new(
         hdd,
-        ssd,
+        ssd.clone(),
         EngineConfig { cache_mode: CacheMode::WriteBack, ..Default::default() },
     )
     .unwrap();
     let r = eng.telemetry();
-    eprintln!("before restart seek_us={} after restart seek_us={} seq={:.0}MB/s", t.drain_seek_us, r.drain_seek_us, r.drain_seq_mb_s);
+    eprintln!("before restart seq={:.0}MB/s after restart seq={:.0}MB/s gaps={gaps:?}", t.drain_seq_mb_s, r.drain_seq_mb_s);
     assert!(
-        r.drain_seek_us < openwincache_engine::flusher::DRAIN_SEEK_US_INIT / 2,
-        "calibration lost on restart: seek_us={}",
-        r.drain_seek_us
+        (r.drain_seq_mb_s - bps as f64 / (1024.0 * 1024.0)).abs() < 1.0,
+        "bandwidth calibration lost on restart: {} MB/s, stored {} B/s",
+        r.drain_seq_mb_s,
+        bps
     );
     eng.shutdown().unwrap();
+    // A restart without new flushes must keep the learned costs, not reset them.
+    assert_eq!(learned(&ssd), (gaps, bps), "restart lost the drain model");
 }
 
 #[test]
