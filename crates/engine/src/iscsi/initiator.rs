@@ -292,7 +292,7 @@ impl IscsiInitiatorClient {
     /// Sends a data-in control command (`INQUIRY`, `READ CAPACITY`, `MODE SENSE`, ...) whose allocation
     /// length is already encoded in `cdb`, expecting at most `alloc` bytes back.
     pub fn control_in(&mut self, cdb: [u8; 16], alloc: u32) -> io::Result<Vec<u8>> {
-        self.scsi(cdb, alloc, &[])
+        self.scsi(cdb, alloc as u64, &[])
     }
 
     pub fn inquiry(&mut self) -> io::Result<Vec<u8>> {
@@ -352,8 +352,7 @@ impl IscsiInitiatorClient {
         }
         let last = u32::from_be_bytes(d[0..4].try_into().unwrap());
         let sector = u32::from_be_bytes(d[4..8].try_into().unwrap());
-        let (n, s) = checked_capacity(last as u64, sector)?;
-        Ok((u32::try_from(n).map_err(|_| bad_capacity())?, s))
+        checked_capacity(last as u64, sector)
     }
 
     pub fn read_blocks(&mut self, lba: u64, blocks: u32, sector_size: u32) -> io::Result<Vec<u8>> {
