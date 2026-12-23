@@ -99,13 +99,12 @@ fn embed_windows_resources(ver: &str) {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    // FileVersion takes up to four u16 parts from the numeric core (before any "-pre"/"+build").
-    let core = ver.split(['-', '+']).next().unwrap_or_default();
-    let mut nums = core
-        .split('.')
-        .map(|p| p.parse::<u16>().unwrap_or_else(|_| panic!("version part {p:?} of {ver:?} is not a u16")))
+    // FileVersion takes up to four u16 parts; non-numeric parts like "beta" are skipped.
+    let mut nums = ver
+        .split(['.', '-'])
+        .filter_map(|p| p.parse::<u16>().ok())
         .collect::<Vec<_>>();
-    assert!(nums.len() <= 4, "version {ver:?} has more than four numeric parts");
+    nums.truncate(4);
     while nums.len() < 4 {
         nums.push(0);
     }
