@@ -1,0 +1,57 @@
+[package]
+name = "proto-aim-devio"
+version = "0.1.0"
+edition = "2021"
+
+# Phase 1 prototype: asynchronous user-mode block device on top of Arsenal
+# Image Mounter (AIM) using the DevIoDrv async protocol (IOCTL_DEVIODRV_*).
+#
+# Unlike the Phase 0 SHM prototype (synchronous, QD1, one request in flight),
+# this server runs a pool of N exchange workers, each with its own page-locked
+# exchange buffer and its own outstanding IOCTL_DEVIODRV_EXCHANGE_IO. That lets
+# the phdskmnt miniport keep multiple IOs in flight (QD > 1), which the SHM
+# single-slot protocol cannot do.
+#
+# Protocol: see ../DEVIODRV-PROTOCOL.md (reverse engineered from AIM AGPLv3
+# sources: DevioDrvService.cs, dispatch.cpp, irpfwd.cpp, imdproxy.h).
+#
+# Backing store is a sparse file on the real pass-through disk, so a huge
+# logical size costs no real space until written (dummy backend for the
+# transport/throughput test; later replaced by the OWC cache engine).
+
+[[bin]]
+name = "proto-aim-devio"
+path = "src/main.rs"
+
+[dependencies]
+# The OWC cache engine (L1 RAM + L2 SSD + HDD backing). Path points at the full
+# fork checkout (workspace root) because the engine crate uses workspace
+# inheritance (version.workspace) and a sibling crate (openwincache-protocol).
+openwincache-engine = { path = "../../crates/engine" }
+# CacheMode / WorkloadProfile / EnginePolicy / RamFlushMode types (Phase 2 M2 CLI).
+openwincache-protocol = { path = "../../crates/protocol" }
+# Raw-disk identity marker + token (Phase 2 M1): same crc32c/rand versions as the engine.
+crc32c = "0.6"
+rand = "0.8"
+sha2 = "0.10"
+
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Services",
+] }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+
+# Standalone package, not a member of the openwincache workspace.
+[workspace]
