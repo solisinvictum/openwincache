@@ -205,6 +205,11 @@ pub fn download_and_verify_update(
     // Fail closed: without a digest the installer is never downloaded and launched elevated.
     let no_sums = || t("Could not verify the installer: the release checksum file (SHA256SUMS.txt) is missing or unreadable. Open GitHub to download manually.").to_string();
     let sums_url = update.checksums_url.as_ref().ok_or_else(no_sums)?;
+    // Both URLs may come from the user-writable ui-state.json: they must point at this project's
+    // own release assets, or any GitHub repo could serve a matching checksum file and installer.
+    if !is_own_release_asset_url(sums_url) || !is_own_release_asset_url(&asset.download_url) {
+        return Err(t("The update download does not come from the OpenWinCache releases on GitHub. Open GitHub to download manually.").to_string());
+    }
     let expected_sha256 = match http_get_bytes(sums_url, &user_agent(), None, false) {
         Ok(FetchResult::Ok { body, .. }) => parse_sha256sums(&String::from_utf8_lossy(&body), safe_name),
         _ => None,
@@ -373,8 +378,29 @@ pub fn simulated_update(current: &AppVersion) -> AvailableUpdate {
     }
 }
 
+/// `https://github.com/<owner>/<repo>/releases/download/<tag>/<file>` of this project only.
+fn is_own_release_asset_url(url: &str) -> bool {
+    let prefix = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/");
+    let Some(rest) = url.strip_prefix(&prefix) else { return false };
+    let parts: Vec<&str> = rest.split('/').collect();
+    http::validate_github_https_url(url).is_ok()
+        && parts.len() == 2
+        && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.contains(['?', '#', '\\', '%']))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_asset_urls_are_pinned_to_this_repo() {
+        use super::is_own_release_asset_url as ok;
+        assert!(ok("https://github.com/openwincache/openwincache/releases/download/v0.3.0/SHA256SUMS.txt"));
+        assert!(!ok("https://github.com/evil/openwincache/releases/download/v0.3.0/SHA256SUMS.txt"));
+        assert!(!ok("https://github.com/openwincache/openwincache/releases/download/v0.3.0/../../x/y"));
+        assert!(!ok("https://github.com/openwincache/openwincache/releases/download/v0.3.0/a/b"));
+        assert!(!ok("http://github.com/openwincache/openwincache/releases/download/v0.3.0/x.exe"));
+        assert!(!ok("https://github.com/openwincache/openwincache/releases/download/v0.3.0/x.exe?y=1"));
+    }
+
     use super::*;
     use crate::updater::state::cleanup_old_installers;
 

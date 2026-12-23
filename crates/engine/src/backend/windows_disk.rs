@@ -1131,10 +1131,27 @@ impl CacheFileStore {
         )?;
         // Identity and size come from the opened handle, not the path (no check-to-open race).
         let existing = verify_cache_file_handle(file.raw_handle())?;
-        if existing != size {
-            set_file_size(file.raw_handle(), size)?;
+        let mut store = CacheFileStore { io: AlignedIo::new(file, 4096), size: existing };
+        if existing != 0 {
+            // Never resize or overwrite a foreign file (hosts, config.json, a binary ...) that
+            // a setup request happens to name: an existing file must look like a cache store.
+            let sb_bytes = 2 * crate::superblock::SB_SIZE;
+            let ok = existing >= sb_bytes as u64 && {
+                let mut header = vec![0u8; sb_bytes];
+                store.read_at(0, &mut header)?;
+                crate::superblock::header_is_owc_or_blank(&header)
+            };
+            if !ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cache file rejected: the existing file is not an OpenWinCache cache file",
+                ));
+            }
         }
-        let store = CacheFileStore { io: AlignedIo::new(file, 4096), size };
+        if existing != size {
+            set_file_size(store.io.file.raw_handle(), size)?;
+        }
+        store.size = size;
         if existing == 0 {
             // SetFileValidData exposes whatever the volume held before. A fresh file must not
             // start with a stale but valid superblock (e.g. of a deleted cache.owc), whose

@@ -286,6 +286,12 @@ T.update({
     "This release does not include a Windows Setup installer asset. Open GitHub to download manually.":
         "Esta versão não inclui um instalador do Windows. Abra o GitHub para baixar manualmente.",
     "Invalid installer filename in release.": "Nome de arquivo do instalador inválido na versão.",
+    "The update check failed unexpectedly.": "A verificação de atualizações falhou inesperadamente.",
+    "The update download failed unexpectedly.": "O download da atualização falhou inesperadamente.",
+    "Select the hard drive to accelerate first.": "Selecione primeiro o disco rígido a ser acelerado.",
+    "Select the cache partition first.": "Selecione primeiro a partição de cache.",
+    "The update download does not come from the OpenWinCache releases on GitHub. Open GitHub to download manually.":
+        "O download da atualização não vem das versões do OpenWinCache no GitHub. Abra o GitHub para baixar manualmente.",
     "Could not create updates directory: {error}":
         "Não foi possível criar a pasta de atualizações: {error}",
     "Downloaded installer was empty.": "O instalador baixado está vazio.",

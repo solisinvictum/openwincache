@@ -417,10 +417,38 @@ impl SuperblockManager {
     }
 }
 
+/// Decides whether the first `2 * SB_SIZE` bytes of an existing file may belong to an
+/// OpenWinCache cache store: either slot carries the superblock magic, or both slots are zeroed
+/// (a cache file created but never formatted). Anything else is a foreign file that must not be
+/// resized or overwritten as cache storage.
+pub fn header_is_owc_or_blank(header: &[u8]) -> bool {
+    if header.len() < 2 * SB_SIZE {
+        return false;
+    }
+    let slot_a = &header[..SB_SIZE];
+    let slot_b = &header[SB_SIZE..2 * SB_SIZE];
+    if &slot_a[..8] == SB_MAGIC || &slot_b[..8] == SB_MAGIC {
+        return true;
+    }
+    header[..2 * SB_SIZE].iter().all(|&b| b == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::virtual_dev::{VirtualCacheConfig, VirtualCacheStore};
+
+    #[test]
+    fn header_check_accepts_owc_or_blank_only() {
+        let mut h = vec![0u8; 2 * SB_SIZE];
+        assert!(header_is_owc_or_blank(&h));
+        assert!(!header_is_owc_or_blank(&h[..SB_SIZE]));
+        h[SB_SIZE..SB_SIZE + 8].copy_from_slice(SB_MAGIC);
+        assert!(header_is_owc_or_blank(&h));
+        let mut foreign = b"127.0.0.1 localhost\r\n".to_vec();
+        foreign.resize(2 * SB_SIZE, 0);
+        assert!(!header_is_owc_or_blank(&foreign));
+    }
 
     fn store() -> Arc<VirtualCacheStore> {
         VirtualCacheStore::new_shared(VirtualCacheConfig { capacity_bytes: 4 << 20, ..Default::default() }).unwrap()

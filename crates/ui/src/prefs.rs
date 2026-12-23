@@ -60,7 +60,13 @@ pub fn save(path: &Path, prefs: &UiPrefs) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(prefs)?;
-    std::fs::write(path, json)
+    // Write a sibling temp file and rename it over prefs.json: a crash mid-write never leaves a
+    // truncated file (which would silently reset the language), and the tray never reads half.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 #[cfg(test)]
