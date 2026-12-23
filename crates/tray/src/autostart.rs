@@ -6,7 +6,7 @@
 
 use std::io;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
     RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
@@ -52,10 +52,20 @@ pub fn is_enabled() -> bool {
         // No StartupApproved entry: Windows runs the Run value.
         return true;
     }
-    let mut buf = vec![0u8; len as usize];
-    let rc = approved(Some(&mut buf), &mut len);
-    // 0x02/0x06 = enabled, 0x03/0x07 = disabled by the user in Task Manager.
-    !(rc == ERROR_SUCCESS && len > 0 && buf[0] & 1 == 1)
+    // The value can grow between the probe and the read (ERROR_MORE_DATA updates `len`): retry.
+    for _ in 0..3 {
+        if len == 0 || len > 4096 {
+            return true;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let rc = approved(Some(&mut buf), &mut len);
+        if rc == ERROR_MORE_DATA {
+            continue;
+        }
+        // 0x02/0x06 = enabled, 0x03/0x07 = disabled by the user in Task Manager.
+        return !(rc == ERROR_SUCCESS && len > 0 && buf[0] & 1 == 1);
+    }
+    true
 }
 
 pub fn set_enabled(enabled: bool) -> io::Result<()> {

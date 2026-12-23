@@ -339,6 +339,13 @@ impl ServiceRuntime {
         // A boot retry installed after the cancel above (start_saved_config still held op_lock)
         // sees the new generation and never touches the configuration this operation sets up.
         self.user_ops.fetch_add(1, Ordering::SeqCst);
+        // Wake it now instead of after its full delay. No join here: the worker may be blocked on
+        // op_lock, which we hold; it exits as soon as it gets the lock and sees the generation.
+        if let Some(retry) = self.boot_retry.lock().take() {
+            *retry.cancel.0.lock() = true;
+            retry.cancel.1.notify_all();
+            self.state.lock().starting = false;
+        }
         guard
     }
 
@@ -407,13 +414,8 @@ impl ServiceRuntime {
         generation: u64,
     ) {
         // A user operation that raced the registration of this worker owns the state now.
-        let superseded = || {
-            let gone = *cancel.0.lock() || self.user_ops.load(Ordering::SeqCst) != generation;
-            if gone {
-                self.state.lock().starting = false;
-            }
-            gone
-        };
+        // `starting` is cleared by whoever supersedes the worker, never by the worker itself.
+        let superseded = || *cancel.0.lock() || self.user_ops.load(Ordering::SeqCst) != generation;
         for (attempt, delay) in delays.iter().enumerate() {
             {
                 let mut c = cancel.0.lock();
@@ -1154,7 +1156,7 @@ impl ServiceRuntime {
         }
 
         if let Some(ref cf) = cache_file_to_delete {
-            match is_deletable_cache_file(cf).and_then(|()| std::fs::remove_file(cf)) {
+            match delete_verified_cache_file(cf) {
                 Ok(()) => tracing::info!(path = %cf.display(), "deleted cache file after clean flush"),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => tracing::warn!(path = %cf.display(), error = %e, "could not delete cache file"),
@@ -1300,32 +1302,75 @@ fn is_local_absolute_drive_path(path: &str) -> bool {
     if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || !matches!(b[2], b'\\' | b'/') {
         return false;
     }
-    let rest = &p[3..];
-    !rest.contains(':')
-        && !rest.split(['\\', '/']).any(|c| c == ".." || c == ".")
-        && !rest.ends_with(['\\', '/'])
+    // Every component must be an ordinary Win32 name: Win32 maps a reserved device name in ANY
+    // component (D:\CON\x) to the device and silently drops trailing dots and spaces.
+    p[3..].split(['\\', '/']).all(is_plain_path_component)
+}
+
+fn is_plain_path_component(c: &str) -> bool {
+    if c.is_empty() || c == "." || c == ".." || c.ends_with(['.', ' ']) {
+        return false;
+    }
+    if c.chars().any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+        return false;
+    }
+    let stem = c.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    !reserved
 }
 
 /// The service deletes only a regular file that still carries a cache header, never whatever a
 /// (possibly edited) config happens to name.
-fn is_deletable_cache_file(path: &Path) -> std::io::Result<()> {
+/// Opens the entry itself (never a reparse target) with DELETE access, so the checks and the
+/// deletion apply to the very same file object, without a path-based race in between.
+fn open_cache_file_for_delete(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+fn check_deletable_cache_file(file: &std::fs::File) -> std::io::Result<()> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = file.metadata()?;
     let reject = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("not deleting cache file: {m}"));
     if !meta.file_type().is_file() {
         return Err(reject("not a regular file"));
     }
-    if meta.len() == 0 {
-        return Ok(());
-    }
+    // A cache file always starts with a superblock or the blank marker; an empty or short file
+    // is something else (or a placeholder of someone else) and is left alone.
     let mut header = vec![0u8; 2 * openwincache_engine::superblock::SB_SIZE];
-    std::fs::File::open(path)?
-        .read_exact(&mut header)
-        .map_err(|_| reject("too small for a cache file"))?;
+    let mut reader = file;
+    reader.read_exact(&mut header).map_err(|_| reject("too small for a cache file"))?;
     if !openwincache_engine::superblock::header_is_owc_or_blank(&header) {
         return Err(reject("it is not an OpenWinCache cache file"));
     }
     Ok(())
+}
+
+/// Deletes the cache file at `path` after verifying, on the same handle, that it is one.
+fn delete_verified_cache_file(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
+    let file = open_cache_file_for_delete(path)?;
+    check_deletable_cache_file(&file)?;
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
+    unsafe {
+        SetFileInformationByHandle(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
 /// Returns `true` unless the cache store for `cfg` is known to hold no write-back data that is
@@ -1673,6 +1718,32 @@ mod tests {
     use openwincache_protocol::{CacheMode, WorkloadProfile};
 
     #[test]
+    fn delete_cache_file_only_removes_cache_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = openwincache_engine::superblock::SB_SIZE;
+        let write = |name: &str, data: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, data).unwrap();
+            p
+        };
+        let blank = write("blank.owc", &openwincache_engine::superblock::blank_header());
+        delete_verified_cache_file(&blank).unwrap();
+        assert!(!blank.exists());
+        for (name, data) in [
+            ("empty.txt", Vec::new()),
+            ("zeros.bin", vec![0u8; 2 * sb]),
+            ("short.owc", openwincache_engine::superblock::blank_header()[..sb].to_vec()),
+            ("hosts", b"127.0.0.1 localhost\r\n".repeat(1000)),
+        ] {
+            let p = write(name, &data);
+            assert!(delete_verified_cache_file(&p).is_err(), "{name}");
+            assert!(p.exists(), "{name}");
+        }
+        assert!(delete_verified_cache_file(dir.path()).is_err());
+        assert_eq!(delete_verified_cache_file(&dir.path().join("missing")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn sandbox_runtime_lifecycle_and_reconfigure() {
         let rt = ServiceRuntime::new(
             ServiceMode::Sandbox,
@@ -1953,6 +2024,12 @@ mod tests {
             r"D:\a\..\Windows\x.owc",
             r"D:\cache.owc:stream",
             r"D:\dir\",
+            r"D:\CON\cache.owc",
+            r"D:\nul.txt\cache.owc",
+            r"D:\New.\cache.owc",
+            r"D:\a \cache.owc",
+            r"D:\a|b\cache.owc",
+            r"D:\\cache.owc",
         ] {
             assert!(!is_local_absolute_drive_path(bad), "{bad}");
         }

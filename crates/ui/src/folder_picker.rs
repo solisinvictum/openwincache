@@ -34,6 +34,11 @@ fn normalize_drive_hint(raw: &str) -> String {
 /// a not-yet-created directory, or a drive letter like `"E:"`).
 pub fn resolve_initial_dir(hint: Option<&str>) -> Option<PathBuf> {
     let raw = hint?.trim();
+    // `\\?\D:\...` is a valid local cache path; `\\?\UNC\...` and other device paths are not.
+    let raw = match raw.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes()[0].is_ascii_alphabetic() => rest,
+        _ => raw,
+    };
     // UNC/device hints: probing them blocks on SMB for the network timeout.
     if raw.is_empty() || raw.starts_with(['\\', '/']) {
         return None;
@@ -248,5 +253,8 @@ mod tests {
         assert!(resolve_initial_dir(None).is_none());
         assert!(resolve_initial_dir(Some("   ")).is_none());
         assert!(resolve_initial_dir(Some(r"\\10.255.255.1\share\cache.owc")).is_none());
+        assert!(resolve_initial_dir(Some(r"\\?\UNC\10.255.255.1\share\cache.owc")).is_none());
+        let verbatim = format!(r"\\?\{}", nonexistent_child.display());
+        assert_eq!(resolve_initial_dir(Some(&verbatim)).as_deref(), Some(tmp.as_path()));
     }
 }
