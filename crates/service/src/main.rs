@@ -1,5 +1,6 @@
 //! `openwincache-svc`: headless cache service (Sandbox, Windows SCM Service, or Console Production).
 
+mod chap_secret;
 mod config;
 mod ipc_handler;
 mod logging;
