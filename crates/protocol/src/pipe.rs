@@ -18,25 +18,25 @@ use windows::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, RevertToSelf, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    GetLengthSid, GetTokenInformation, IsValidSid, RevertToSelf, TokenElevation, TokenUser,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
     FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-    ImpersonateNamedPipeClient, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
-    OpenThreadToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -139,34 +139,35 @@ fn client_write_all(h: HANDLE, deadline: Instant, buf: &[u8]) -> io::Result<()> 
 }
 
 /// Well-known SID of the LocalSystem account (S-1-5-18), as raw SID bytes.
-const LOCAL_SYSTEM_SID: [u8; 9] = [1, 1, 0, 0, 0, 0, 0, 5, 18];
+const LOCAL_SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+/// Well-known SID of BUILTIN\Administrators (S-1-5-32-544), as raw SID bytes. A LocalSystem
+/// token has this group as its default owner, so objects created by the service carry it.
+const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
 
-/// Returns the user SID (raw bytes) of the given process's token; `pid == 0` means the current
-/// process. Returns `None` when the token or SID cannot be obtained.
-fn process_user_sid(pid: u32) -> Option<Vec<u8>> {
+/// Raw bytes of a valid SID (revision, sub-authority count, 6-byte authority, 4 bytes per sub-authority).
+unsafe fn sid_bytes(sid: PSID) -> Option<Vec<u8>> {
+    if sid.0.is_null() || !IsValidSid(sid).as_bool() {
+        return None;
+    }
+    let len = GetLengthSid(sid) as usize;
+    Some(std::slice::from_raw_parts(sid.0 as *const u8, len).to_vec())
+}
+
+/// SID of the user this process runs as.
+fn current_user_sid() -> Option<Vec<u8>> {
     unsafe {
         let mut token = HANDLE::default();
-        if pid == 0 {
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-                return None;
-            }
-        } else {
-            let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return None;
-            };
-            if OpenProcessToken(proc, TOKEN_QUERY, &mut token).is_err() {
-                let _ = CloseHandle(proc);
-                return None;
-            }
-            let _ = CloseHandle(proc);
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
         }
-        let mut buf = [0u8; 128];
+        // TOKEN_USER + SID (at most 68 bytes); u64 storage keeps the struct aligned.
+        let mut buf = [0u64; 32];
         let mut ret = 0u32;
         let r = GetTokenInformation(
             token,
             TokenUser,
             Some(buf.as_mut_ptr() as *mut c_void),
-            buf.len() as u32,
+            std::mem::size_of_val(&buf) as u32,
             &mut ret,
         );
         let _ = CloseHandle(token);
@@ -174,35 +175,49 @@ fn process_user_sid(pid: u32) -> Option<Vec<u8>> {
             return None;
         }
         let tu = &*(buf.as_ptr() as *const TOKEN_USER);
-        let sid = tu.User.Sid.0 as *const u8;
-        if sid.is_null() {
-            return None;
-        }
-        // SID layout: revision, sub-authority count, 6-byte authority, then 4 bytes per sub-authority.
-        let count = *sid.add(1) as usize;
-        Some(std::slice::from_raw_parts(sid, 8 + 4 * count).to_vec())
+        sid_bytes(tu.User.Sid)
     }
 }
 
-/// Verifies the process behind a connected pipe: it must run in session 0 (services; ordinary
-/// users cannot start processes there, and an unelevated client may not open a LocalSystem
-/// token, so the session is the check that works for every client) or as LocalSystem or the same
-/// user as this client (console/sandbox/test mode). Mitigates pipe-name squatting, where a local
-/// user pre-creates `\\.\pipe\openwincache` and spoofs responses.
-fn pipe_server_is_trusted(h: HANDLE) -> bool {
+/// Owner SID of the pipe object behind a connected client handle. Needs only READ_CONTROL on the
+/// handle (part of GENERIC_READ), no handle to the server process, so it works for unelevated
+/// clients talking to a LocalSystem service.
+fn pipe_owner_sid(h: HANDLE) -> Option<Vec<u8>> {
     unsafe {
-        let mut pid = 0u32;
-        if GetNamedPipeServerProcessId(h, &mut pid).is_err() || pid == 0 {
-            return false;
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = GetSecurityInfo(
+            h,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        );
+        if err.0 != 0 {
+            return None;
         }
-        let mut session = u32::MAX;
-        if windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session).is_ok() && session == 0 {
-            return true;
+        let out = sid_bytes(owner);
+        let _ = LocalFree(HLOCAL(sd.0));
+        out
+    }
+}
+
+/// Verifies who created the pipe a client connected to: the owner of the pipe object must be
+/// LocalSystem, BUILTIN\Administrators (the default owner of objects a LocalSystem service creates)
+/// or the same user as this client (console/sandbox/test mode). An unprivileged user cannot make
+/// either well-known SID the owner of an object, so this stops pipe-name squatting, where a local
+/// user pre-creates `\\.\pipe\openwincache` and spoofs responses. Unlike checking the server
+/// process (session or token), this needs no access to the server process, which unelevated
+/// clients do not get for a LocalSystem service.
+fn pipe_server_is_trusted(h: HANDLE) -> bool {
+    match pipe_owner_sid(h) {
+        Some(sid) => {
+            sid == LOCAL_SYSTEM_SID || sid == ADMINISTRATORS_SID || Some(&sid) == current_user_sid().as_ref()
         }
-        match process_user_sid(pid) {
-            Some(sid) => sid == LOCAL_SYSTEM_SID.to_vec() || Some(sid) == process_user_sid(0),
-            None => false,
-        }
+        None => false,
     }
 }
 
