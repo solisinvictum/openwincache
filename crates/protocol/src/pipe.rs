@@ -206,19 +206,24 @@ fn pipe_owner_sid(h: HANDLE) -> Option<Vec<u8>> {
 }
 
 /// Verifies who created the pipe a client connected to: the owner of the pipe object must be
-/// LocalSystem, BUILTIN\Administrators (the default owner of objects a LocalSystem service creates)
-/// or the same user as this client (console/sandbox/test mode). An unprivileged user cannot make
-/// either well-known SID the owner of an object, so this stops pipe-name squatting, where a local
-/// user pre-creates `\\.\pipe\openwincache` and spoofs responses. Unlike checking the server
-/// process (session or token), this needs no access to the server process, which unelevated
-/// clients do not get for a LocalSystem service.
-fn pipe_server_is_trusted(h: HANDLE) -> bool {
-    match pipe_owner_sid(h) {
-        Some(sid) => {
-            sid == LOCAL_SYSTEM_SID || sid == ADMINISTRATORS_SID || Some(&sid) == current_user_sid().as_ref()
-        }
-        None => false,
+/// LocalSystem or BUILTIN\Administrators (the default owner of objects a LocalSystem service or an
+/// elevated process creates). An unprivileged user cannot make either well-known SID the owner of
+/// an object (CreateNamedPipeW fails with ERROR_INVALID_OWNER), so this stops pipe-name squatting,
+/// where a local user pre-creates `\\.\pipe\openwincache` and spoofs responses. Unlike checking
+/// the server process (session or token), this needs no access to the server process, which
+/// unelevated clients do not get for a LocalSystem service.
+///
+/// A pipe owned by the client's own user is accepted only for other pipe names (sandbox and test
+/// servers run as the user). For the production pipe it is refused: an unelevated process of the
+/// same user could otherwise spoof the service to an elevated UI of that user.
+fn pipe_server_is_trusted(h: HANDLE, pipe_name: &str) -> bool {
+    let Some(sid) = pipe_owner_sid(h) else {
+        return false;
+    };
+    if sid == LOCAL_SYSTEM_SID || sid == ADMINISTRATORS_SID {
+        return true;
     }
+    !pipe_name.eq_ignore_ascii_case(crate::DEFAULT_PIPE_NAME) && Some(&sid) == current_user_sid().as_ref()
 }
 
 /// Connects to `pipe_name`, sends one request, and returns the reply.
@@ -253,7 +258,7 @@ pub fn request(pipe_name: &str, req: &IpcRequest, timeout: Duration) -> io::Resu
     };
     let result = (|| {
         // Reject squatted pipes before sending anything: the server must be the real service.
-        if !pipe_server_is_trusted(handle) {
+        if !pipe_server_is_trusted(handle, pipe_name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "pipe server is not the OpenWinCache service (possible pipe-name squatting)",
